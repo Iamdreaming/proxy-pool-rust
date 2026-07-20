@@ -312,11 +312,12 @@ pub struct GeoIpSettings {
     pub domestic_countries: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FreePoolSettings {
-    #[serde(default = "default_max_retry")]
-    pub max_retry: u32,
-}
+/// Placeholder for free-pool-related settings.
+///
+/// Historical configs may still contain dead keys such as `max_retry`; those are
+/// ignored by serde so old YAML keeps loading.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FreePoolSettings {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubDiscoverConfig {
@@ -1101,9 +1102,6 @@ fn default_geoip_cache_ttl() -> u64 {
 fn default_domestic_countries() -> Vec<String> {
     vec!["CN".into()]
 }
-fn default_max_retry() -> u32 {
-    3
-}
 fn default_github_max() -> u32 {
     20
 }
@@ -1205,11 +1203,6 @@ impl Default for WarpSettings {
     }
 }
 impl Default for GeoIpSettings {
-    fn default() -> Self {
-        serde_yaml::from_str("{}").unwrap()
-    }
-}
-impl Default for FreePoolSettings {
     fn default() -> Self {
         serde_yaml::from_str("{}").unwrap()
     }
@@ -1348,6 +1341,22 @@ mod tests {
         // Missing field defaults to Quorum in PoolSettings
         let pool: PoolSettings = serde_yaml::from_str("{}").unwrap();
         assert_eq!(pool.target_admission, TargetAdmissionConfig::Quorum);
+    }
+
+    #[test]
+    fn free_pool_settings_ignores_legacy_max_retry() {
+        // max_retry was removed as a dead runtime field; old YAML must still load.
+        let settings: Settings = serde_yaml::from_str(
+            r#"
+free_pool:
+  max_retry: 3
+"#,
+        )
+        .expect("legacy free_pool.max_retry must deserialize");
+
+        // Empty FreePoolSettings is the only remaining shape.
+        let _ = settings.free_pool;
+        assert_eq!(default_validate_interval(), 60);
     }
 
     #[test]

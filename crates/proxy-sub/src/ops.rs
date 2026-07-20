@@ -6,9 +6,11 @@ use std::time::Instant;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use proxy_core::config::SubscriptionConfig;
+use proxy_core::config::{PoolSettings, SubscriptionConfig};
+use proxy_core::models::Proxy;
 use proxy_core::source_origin::{CredibilityLevel, SourceOrigin};
 use proxy_core::store::ProxyStore;
+use proxy_core::validator::{TargetAdmission, ValidationTarget, Validator};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
@@ -269,12 +271,40 @@ pub struct SubscriptionSourcesSnapshot {
     pub sources: Vec<SubscriptionSourceStatus>,
 }
 
+/// Thin admission config for Basic subscription validate-then-admit.
+///
+/// Built from pool settings so subscription apply uses the same targets,
+/// concurrency, and admission policy as free-pool fetcher admission.
+#[derive(Debug, Clone)]
+pub struct BasicAdmitConfig {
+    pub targets: Vec<ValidationTarget>,
+    pub concurrency: usize,
+    pub admission: TargetAdmission,
+}
+
+impl BasicAdmitConfig {
+    /// Build admit config from pool settings (effective targets + concurrency + admission).
+    pub fn from_pool(pool: &PoolSettings) -> Self {
+        Self {
+            targets: pool
+                .effective_validate_targets()
+                .into_iter()
+                .map(ValidationTarget::from)
+                .collect(),
+            concurrency: pool.validate_concurrency.max(1),
+            admission: pool.target_admission.into(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SubscriptionOpsHandle {
     state: SubscriptionOpsState,
     source: Arc<Mutex<SubscriptionSource>>,
     store: Arc<ProxyStore>,
     pending: Arc<PendingStore>,
+    validator: Validator,
+    admit: BasicAdmitConfig,
 }
 
 impl SubscriptionOpsHandle {
@@ -282,6 +312,8 @@ impl SubscriptionOpsHandle {
         config: SubscriptionConfig,
         store: Arc<ProxyStore>,
         pending: Arc<PendingStore>,
+        validator: Validator,
+        admit: BasicAdmitConfig,
     ) -> Self {
         let state = SubscriptionOpsState::from_config(&config, Some(store.clone()));
         let source = Arc::new(Mutex::new(SubscriptionSource::new(
@@ -293,6 +325,8 @@ impl SubscriptionOpsHandle {
             source,
             store,
             pending,
+            validator,
+            admit,
         }
     }
 
@@ -322,7 +356,16 @@ impl SubscriptionOpsHandle {
         };
         let report = {
             let mut source = self.source.lock().await;
-            run_entry(&entry, &mut source, &self.store, &self.pending, mode).await
+            run_entry(
+                &entry,
+                &mut source,
+                &self.store,
+                &self.pending,
+                &self.validator,
+                &self.admit,
+                mode,
+            )
+            .await
         };
         self.state.update_report(report.clone()).await;
         Ok(Some(report))
@@ -336,7 +379,16 @@ impl SubscriptionOpsHandle {
         let mut reports = Vec::with_capacity(entries.len());
         let mut source = self.source.lock().await;
         for entry in entries {
-            let report = run_entry(&entry, &mut source, &self.store, &self.pending, mode).await;
+            let report = run_entry(
+                &entry,
+                &mut source,
+                &self.store,
+                &self.pending,
+                &self.validator,
+                &self.admit,
+                mode,
+            )
+            .await;
             self.state.update_report(report.clone()).await;
             reports.push(report);
         }
@@ -508,6 +560,8 @@ async fn run_entry(
     source: &mut SubscriptionSource,
     store: &ProxyStore,
     pending: &PendingStore,
+    validator: &Validator,
+    admit: &BasicAdmitConfig,
     mode: SubscriptionRefreshMode,
 ) -> SubscriptionSourceReport {
     let started_at = Utc::now();
@@ -625,12 +679,19 @@ async fn run_entry(
     report.recommendation = recommend_apply(&report);
 
     if mode.applies() && !apply_reject_policy(&mut report) {
-        for (proxy, display_url) in &staged_basics {
+        // Validate-then-admit: only store Basic proxies that pass pool validation.
+        let survivors =
+            validate_and_classify_basics(&staged_basics, validator, admit, &mut report).await;
+        for proxy in &survivors {
+            let display_url = staged_basics
+                .iter()
+                .find(|(candidate, _)| candidate.dedup_key() == proxy.dedup_key())
+                .map(|(_, url)| url.clone());
             match store.add(proxy).await {
                 Ok(()) => report.stored_basic += 1,
                 Err(e) => report.errors.push(SubscriptionSourceError {
                     stage: "store_basic".into(),
-                    url: Some(display_url.clone()),
+                    url: display_url,
                     message: e.to_string(),
                 }),
             }
@@ -664,6 +725,55 @@ async fn run_entry(
     }
 
     report
+}
+
+/// Validate staged Basic proxies and record failures with stage `validate_basic`.
+///
+/// Returns only the updated alive proxies (with validation fields written by the
+/// validator). Callers must `store.add` these survivors — never the pre-validate copies.
+async fn validate_and_classify_basics(
+    staged_basics: &[(Proxy, String)],
+    validator: &Validator,
+    admit: &BasicAdmitConfig,
+    report: &mut SubscriptionSourceReport,
+) -> Vec<Proxy> {
+    if staged_basics.is_empty() {
+        return Vec::new();
+    }
+
+    let candidates: Vec<Proxy> = staged_basics
+        .iter()
+        .map(|(proxy, _)| proxy.clone())
+        .collect();
+    let alive = validator
+        .validate_many_against_targets(
+            &candidates,
+            &admit.targets,
+            admit.concurrency,
+            admit.admission,
+        )
+        .await;
+
+    record_basic_validation_failures(staged_basics, &alive, report);
+    alive
+}
+
+/// Push `validate_basic` errors for staged candidates missing from the alive set.
+fn record_basic_validation_failures(
+    staged_basics: &[(Proxy, String)],
+    alive: &[Proxy],
+    report: &mut SubscriptionSourceReport,
+) {
+    let alive_keys: HashSet<String> = alive.iter().map(|proxy| proxy.dedup_key()).collect();
+    for (proxy, display_url) in staged_basics {
+        if !alive_keys.contains(&proxy.dedup_key()) {
+            report.errors.push(SubscriptionSourceError {
+                stage: "validate_basic".into(),
+                url: Some(display_url.clone()),
+                message: "basic proxy failed admission validation".into(),
+            });
+        }
+    }
 }
 
 fn empty_report(
@@ -1111,8 +1221,11 @@ fn redact_url(raw_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxy_core::config::{AggregatorEntryConfig, GitHubDiscoverConfig, TelegramDiscoverConfig};
-    use proxy_core::models::Protocol;
+    use proxy_core::config::{
+        AggregatorEntryConfig, GitHubDiscoverConfig, PoolSettings, TelegramDiscoverConfig,
+    };
+    use proxy_core::models::{Protocol, Proxy};
+    use proxy_core::validator::{TargetAdmission, ValidationTarget, Validator};
 
     fn config_with_sources() -> SubscriptionConfig {
         SubscriptionConfig {
@@ -1345,6 +1458,120 @@ mod tests {
         assert_eq!(report.stored_basic, 0);
         assert_eq!(report.stored_encrypted, 0);
         assert_eq!(report.errors[0].stage, "recommendation_policy");
+    }
+
+    #[test]
+    fn test_basic_admit_config_from_pool() {
+        let pool = PoolSettings {
+            validate_target_url: "https://one.example/check".into(),
+            validate_target_urls: vec![],
+            validate_targets: vec![],
+            validate_concurrency: 7,
+            target_admission: proxy_core::config::TargetAdmissionConfig::Strict,
+            ..PoolSettings::default()
+        };
+        let admit = BasicAdmitConfig::from_pool(&pool);
+        assert_eq!(admit.concurrency, 7);
+        assert_eq!(admit.admission, TargetAdmission::Strict);
+        assert_eq!(admit.targets.len(), 1);
+        assert_eq!(admit.targets[0].url, "https://one.example/check");
+    }
+
+    #[test]
+    fn test_record_basic_validation_failures_marks_dead_only() {
+        let alive = Proxy::new("1.1.1.1", 8080, Protocol::Http);
+        let dead = Proxy::new("2.2.2.2", 8080, Protocol::Http);
+        let staged = vec![
+            (alive.clone(), "https://src/a".into()),
+            (dead, "https://src/b".into()),
+        ];
+        let mut report = empty_report(
+            test_descriptor(),
+            SubscriptionRefreshMode::Apply,
+            Utc::now(),
+        );
+
+        record_basic_validation_failures(&staged, &[alive], &mut report);
+
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].stage, "validate_basic");
+        assert_eq!(report.errors[0].url.as_deref(), Some("https://src/b"));
+        // stored_basic is only incremented on successful store.add of survivors.
+        assert_eq!(report.stored_basic, 0);
+    }
+
+    #[test]
+    fn test_admit_success_path_counts_only_survivors() {
+        // Simulates post-validation store accounting: only survivors increase
+        // stored_basic; dead candidates never reach store.add.
+        let mut s1 = Proxy::new("10.0.0.1", 1080, Protocol::Socks5);
+        s1.last_check = Some(Utc::now());
+        s1.success_count = 1;
+        let mut s2 = Proxy::new("10.0.0.2", 1080, Protocol::Socks5);
+        s2.last_check = Some(Utc::now());
+        s2.success_count = 1;
+        let survivors = vec![s1.clone(), s2.clone()];
+        let staged = vec![
+            (s1, "https://src/a".into()),
+            (s2, "https://src/b".into()),
+            (
+                Proxy::new("10.0.0.3", 1080, Protocol::Socks5),
+                "https://src/c".into(),
+            ),
+        ];
+        let mut report = empty_report(
+            test_descriptor(),
+            SubscriptionRefreshMode::Apply,
+            Utc::now(),
+        );
+        record_basic_validation_failures(&staged, &survivors, &mut report);
+
+        // Only one dead candidate is reported.
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].stage, "validate_basic");
+
+        // Admission accounting mirrors "store only survivors".
+        let admitted = survivors.len();
+        assert_eq!(admitted, 2);
+        report.stored_basic = admitted;
+        assert_eq!(report.stored_basic, 2);
+        assert!(
+            staged
+                .iter()
+                .any(|(p, _)| !survivors.iter().any(|s| s.dedup_key() == p.dedup_key()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validate_and_classify_basics_rejects_unreachable() {
+        // Unreachable proxies against a short-timeout target must not be admitted.
+        let validator = Validator::new("https://127.0.0.1:1/unreachable", 1);
+        let admit = BasicAdmitConfig {
+            targets: vec![ValidationTarget::new("https://127.0.0.1:1/unreachable")],
+            concurrency: 2,
+            admission: TargetAdmission::Quorum,
+        };
+        let staged = vec![(
+            Proxy::new("203.0.113.10", 8080, Protocol::Http),
+            "https://sub.example/basic".into(),
+        )];
+        let mut report = empty_report(
+            test_descriptor(),
+            SubscriptionRefreshMode::Apply,
+            Utc::now(),
+        );
+
+        let survivors =
+            validate_and_classify_basics(&staged, &validator, &admit, &mut report).await;
+
+        assert!(survivors.is_empty());
+        assert_eq!(report.stored_basic, 0);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.stage == "validate_basic")
+        );
     }
 
     #[test]

@@ -30,7 +30,7 @@ use proxy_core::warp::health::WarpHealthChecker;
 use proxy_core::xray_status::XrayStatusRegistry;
 use proxy_gateway::ProxyGateway;
 use proxy_gateway::UpstreamSelector;
-use proxy_sub::ops::{SubscriptionOpsHandle, subscription_ops_loop};
+use proxy_sub::ops::{BasicAdmitConfig, SubscriptionOpsHandle, subscription_ops_loop};
 use proxy_sub::pending::PendingStore;
 use proxy_xray::config_gen::ConfigGenerator;
 use proxy_xray::outbound_sync::{OutboundSync, OutboundSyncOptions, XrayValidationPlan};
@@ -122,9 +122,10 @@ async fn main() -> anyhow::Result<()> {
             v
         }
     };
+    let admit = BasicAdmitConfig::from_pool(&settings.pool);
     let scheduler = Arc::new(Scheduler::new(
         fetchers,
-        validator,
+        validator.clone(),
         store.clone(),
         settings.pool.clone(),
         settings.capabilities.clone(),
@@ -143,6 +144,8 @@ async fn main() -> anyhow::Result<()> {
                 sub_config,
                 store.clone(),
                 Arc::new(PendingStore::new(conn)),
+                validator,
+                admit,
             )),
             Err(e) => {
                 tracing::error!(
