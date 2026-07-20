@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/proxy-sub/backend/subscription-source-report-contract.md", "reason": "Report counters and apply policy; extend for validate-then-admit"}
+{"file": ".trellis/spec/proxy-sub/backend/index.md", "reason": "proxy-sub package index"}
+{"file": ".trellis/spec/proxy-core/backend/quality-guidelines.md", "reason": "Quality and admission related guidelines"}
+{"file": ".trellis/spec/proxy-core/backend/scenario-quality-tiers.md", "reason": "Premium hard boundary must not regress free_pool"}
+{"file": "docs/ROADMAP.md", "reason": "P0-C Ready acceptance draft"}
+{"file": ".trellis/tasks/07-19-dirty-window-hardening-v1/prd.md", "reason": "Locked D1/D2/D3 and AC1-AC6"}
+{"file": ".trellis/tasks/07-19-dirty-window-hardening-v1/design.md", "reason": "Admit wiring and config removal design"}
+{"file": ".trellis/tasks/07-19-dirty-window-hardening-v1/implement.md", "reason": "Execution checklist"}

@@ -64,7 +64,7 @@
 |------|------|
 | **保** | Gateway HTTP CONNECT/SOCKS5、QualityTier 回退、WARP 健康、xray 准入复验、Redis 评分/circuit、`/api/status` `/readyz`、业务 e2e smoke、route_test |
 | **冻** | Dashboard 打磨、mcp-api-contract-smoke-v2、质量 dashboard、fetcher 来源排名、订阅 GitHub/LLM 自动发现扩源、多租户/鉴权/告警集成 |
-| **后做** | P0-A/B 已 Done；P0-C 进行中见 §Now |
+| **后做** | P0-A/B/C 已 Done；下一条按需从 Later/Keep-Later 用户确认后开工 |
 
 **心智**：个人稳定代理出口网关（xray + WARP 主用），不是免费代理抓取平台。
 
@@ -75,27 +75,16 @@
 - **过程债结论仍有效**：`process-debt-convergence` 已归档；7 条 `wip: paused ...` stash 保持 Keep-Later（**禁止**默认 drop/apply/pop/clear）；明细见  
   `.trellis/tasks/archive/2026-07/07-18-process-debt-convergence/inventory.md`。
 - **D2**：Now 仅允许 1 条；须经 Trellis `task.py start` 写入，禁止未 start 即写 Now。
-- **可用性收敛期**：Now = P0-C；P2 契约/UI 与 Keep-Later 平台项 **不抢 Now**、**默认不 Resume stash**。
-- `reliable-exit-defaults-v1` / `gateway-failure-feedback-v1` 已完成并归档（见 Done），不再占用 Now。
+- **可用性收敛期**：P0-A/B/C 已 Done；Now 空；P2 契约/UI 与 Keep-Later 平台项 **不抢 Now**、**默认不 Resume stash**。
+- `reliable-exit-defaults-v1` / `gateway-failure-feedback-v1` / `dirty-window-hardening-v1` 已完成并归档（见 Done），不再占用 Now。
 - `metrics-low-cardinality-audit-v1` 已完成并归档（见 Done），不再占用 Now。
 - 不直接 SSH 到 dev；默认验证仍走 GitHub Actions、公开 HTTP 状态与 MCP 只读入口（见 `docs/dev-validation.md`）。
 
 ## Now
 
-### P0-C — `dirty-window-hardening-v1`
+**当前无业务 Now。**
 
-**Trellis**：`.trellis/tasks/07-19-dirty-window-hardening-v1`（`in_progress`）
-
-**目标**：缩短脏代理可被选中的窗口；删除 `free_pool.max_retry` 死字段；Basic 订阅 validate-then-admit；example `validate_interval_sec` 对齐 60s。
-
-**非目标**：大规模关闭 fetcher；选择层 min_score 门闸；encrypted/PendingStore；自动清理 UI；订阅自动发现扩源；改 P0-B cooldown。
-
-**验收**（详 PRD AC1–AC6）：
-
-- [x] example 与代码默认 `validate_interval` 对齐 60s
-- [x] 删除 `max_retry` 死字段；旧 YAML 兼容忽略
-- [x] Basic 入池：未验证不 `store.add`；验证成功可入库
-- [x] free pool 仍不进 premium（回归 QualityTier 测试）
+可用性收敛 P0-A/B/C 均已完成。下一条须用户确认后经 Trellis `task.py start` 再写入本节（Later P2 或明确 Resume 的 Keep-Later）。
 
 ## Keep-Later
 
@@ -118,6 +107,20 @@
 ## Done
 
 > 以下为**历史完成**记录，非当前主线。当前执行信号以 §Now / §Ready / §Keep-Later 为准。
+
+### P0 — `dirty-window-hardening-v1`
+
+**目标**：缩短脏代理可被选中的窗口；删除 `free_pool.max_retry`；Basic 订阅 validate-then-admit；example `validate_interval_sec` 对齐 60s。
+
+**当前状态**：已完成；任务目录归档至 `.trellis/tasks/archive/2026-07/07-19-dirty-window-hardening-v1`（归档提交后路径生效）。
+
+**主要完成项**：
+
+- [x] 删除 `FreePoolSettings.max_retry`；旧 YAML 兼容忽略
+- [x] example `validate_interval_sec: 60` 与代码默认对齐
+- [x] Basic apply：`Validator::validate_many_against_targets` 后仅存活 `store.add`；失败 stage `validate_basic`
+- [x] `SubscriptionOpsHandle` 注入 Validator + `BasicAdmitConfig`；premium free_pool 回归绿
+- [x] subscription-source-report-contract 同步 validate-then-admit
 
 ### P0 — `gateway-failure-feedback-v1`
 
@@ -685,9 +688,9 @@
 
 当前可信排队（可用性优先）：
 
-1. Now：**P0-C** `dirty-window-hardening-v1`（in_progress）。
-2. Ready：空（P0-A/B Done；C 在 Now）。
-3. Later(P2)：`api-readonly-contract-minimal-v1`（不抢 P0）。
+1. Now：空（P0-A/B/C 已 Done）。
+2. Ready：空。
+3. Later(P2)：`api-readonly-contract-minimal-v1`（不抢可用性主线；须用户确认后 start）。
 4. Keep-Later 仅在用户明确 Resume 后单开任务；**可用性收敛期默认禁止**恢复 stash。
 5. archive `2026-07/` 历史任务保留只读，不删不改正文充当 active。
 

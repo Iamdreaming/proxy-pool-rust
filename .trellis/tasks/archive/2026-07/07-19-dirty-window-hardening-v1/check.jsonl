@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/proxy-sub/backend/subscription-source-report-contract.md", "reason": "stored_basic and apply policy consistency"}
+{"file": ".trellis/spec/proxy-core/backend/scenario-quality-tiers.md", "reason": "premium free_pool regression"}
+{"file": ".trellis/spec/proxy-core/backend/xray-route-eligibility.md", "reason": "boundary: no P0-B/xray eligibility changes"}
+{"file": "docs/ROADMAP.md", "reason": "P0-C AC checklist"}
+{"file": ".trellis/tasks/07-19-dirty-window-hardening-v1/prd.md", "reason": "AC1-AC6"}
+{"file": ".trellis/tasks/07-19-dirty-window-hardening-v1/design.md", "reason": "design boundaries for check"}
+{"file": ".trellis/tasks/07-19-dirty-window-hardening-v1/implement.md", "reason": "validation commands"}
