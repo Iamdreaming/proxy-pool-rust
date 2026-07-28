@@ -296,3 +296,38 @@ Closed scenario-quality-tiers: any/standard/premium exit tables, dual-parse rout
 ### Next Steps
 
 - None - task complete
+
+
+## Session 8: 光猫 NAT 耗尽防护：验证拨号预算
+
+**Date**: 2026-07-28
+**Task**: 光猫 NAT 耗尽防护：验证拨号预算
+**Package**: proxy-core
+**Branch**: `main`
+
+### Summary
+
+诊断 free-proxy 全量 revalidate 打满家宽 NAT；实现更安全默认值 + revalidate/admission dial budget + circuit-open 跳过 + dedup_key 存活匹配；写入 validation-dial-budgets spec。
+
+### Main Changes
+
+(Add details)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `57cefc8` | (see git log) |
+| `832cbb3` | (see git log) |
+
+### Testing
+
+- [OK] (Add test results)
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
