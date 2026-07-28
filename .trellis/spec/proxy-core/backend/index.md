@@ -13,3 +13,4 @@ breaker, WARP integration, dedup, EWMA, and pacing.
 | [Settings Edit API Contract](./config-edit-api.md) | Cross-layer settings read/write contract, redaction, validation, and restart semantics |
 | [Xray Route Eligibility](./xray-route-eligibility.md) | `try_xray` / `route_test` fresh-success filter (D2), circuit-open exclusion, latency preference |
 | [Scenario Quality Tiers](./scenario-quality-tiers.md) | `QualityTier` exit-order tables, routes YAML dual-parse, premium hard boundary, `RouteDecision.tier` |
+| [Validation Dial Budgets](./validation-dial-budgets.md) | Home-NAT guard: revalidate/admission dial caps, safer defaults, `dedup_key` alive matching |

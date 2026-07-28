@@ -302,20 +302,43 @@ impl Scheduler {
     }
 
     async fn validate_candidates(&self, candidates: &[Proxy]) -> Vec<Proxy> {
+        let unique = candidates.len();
+        let (batch, capped) = cap_admission_batch(
+            candidates.to_vec(),
+            self.settings.admission_max_dials_per_cycle,
+        );
+        let dialed = batch.len();
+        tracing::info!(
+            unique,
+            dialed,
+            capped,
+            "fetch validate: unique={unique} dialed={dialed} capped={capped}"
+        );
+
         let targets: Vec<ValidationTarget> = self
             .settings
             .effective_validate_targets()
             .into_iter()
             .map(ValidationTarget::from)
             .collect();
-        self.validator
+        let validated = self
+            .validator
             .validate_many_against_targets(
-                candidates,
+                &batch,
                 &targets,
                 self.settings.validate_concurrency,
                 self.settings.target_admission.into(),
             )
-            .await
+            .await;
+        tracing::info!(
+            unique,
+            dialed,
+            capped,
+            validated = validated.len(),
+            "fetch validate complete: unique={unique} dialed={dialed} capped={capped} validated={}",
+            validated.len()
+        );
+        validated
     }
 
     async fn update_fetcher_statuses(&self, reports: &[FetcherRunReport]) {
@@ -365,13 +388,30 @@ impl Scheduler {
     }
 
     /// Re-validate proxies already in the store; drop dead ones.
+    ///
+    /// Uses a global dial budget across Http/Https/Socks5, skips pure
+    /// circuit-open proxies, and prefers the oldest `last_check` first so large
+    /// pools rotate coverage across cycles without exhausting home-modem NAT.
     pub async fn revalidate_existing(&self) -> anyhow::Result<()> {
+        let mut pooled = Vec::new();
         for protocol in [Protocol::Http, Protocol::Https, Protocol::Socks5] {
-            let existing = self.store.all(protocol).await?;
-            if existing.is_empty() {
-                continue;
+            match self.store.all(protocol).await {
+                Ok(mut existing) => pooled.append(&mut existing),
+                Err(e) => {
+                    tracing::warn!("failed to list {protocol:?} proxies for revalidate: {e}");
+                }
             }
+        }
 
+        let pooled_count = pooled.len();
+        let selection =
+            select_revalidate_batch(pooled, self.settings.revalidate_max_dials_per_cycle);
+        let dialed = selection.to_dial.len();
+        let skipped_circuit_open = selection.skipped_circuit_open;
+        let capped = selection.capped;
+
+        let mut alive = 0usize;
+        if !selection.to_dial.is_empty() {
             let targets: Vec<ValidationTarget> = self
                 .settings
                 .effective_validate_targets()
@@ -381,7 +421,7 @@ impl Scheduler {
             let outcomes = self
                 .validator
                 .validate_many_with_results(
-                    &existing,
+                    &selection.to_dial,
                     &targets,
                     self.settings.validate_concurrency,
                     self.settings.target_admission.into(),
@@ -399,24 +439,48 @@ impl Scheduler {
                 }
             }
 
-            let alive_keys: std::collections::HashSet<String> = outcomes
+            // Use protocol-aware dedup keys. Global revalidate pools Http/Https/
+            // Socks5 together, so host:port alone can collide across protocols
+            // and would incorrectly skip mark_failed for a dead sibling.
+            let alive_dedup: std::collections::HashSet<String> = outcomes
                 .iter()
-                .filter_map(|o| o.alive_proxy.as_ref().map(|p| p.key()))
+                .filter_map(|o| o.alive_proxy.as_ref().map(|p| p.dedup_key()))
+                .collect();
+            alive = alive_dedup.len();
+
+            let fail_reason_by_hostport: HashMap<&str, &str> = outcomes
+                .iter()
+                .filter(|o| o.alive_proxy.is_none())
+                .filter_map(|o| {
+                    o.error_type
+                        .map(|et| (o.proxy_key.as_str(), error_type_to_reason(et)))
+                })
                 .collect();
 
-            for p in &existing {
-                if !alive_keys.contains(&p.key()) {
-                    let reason = outcomes
-                        .iter()
-                        .find(|o| o.proxy_key == p.key())
-                        .and_then(|o| o.error_type.map(error_type_to_reason))
-                        .unwrap_or("validation_failed");
-                    if let Err(e) = self.store.mark_failed_with_circuit(p, reason).await {
-                        tracing::warn!("failed to mark {} as failed: {e}", p.key());
-                    }
+            // Only mark dialed proxies that failed. Undialed / circuit-open
+            // entries keep their existing score and state for later cycles.
+            for p in &selection.to_dial {
+                if alive_dedup.contains(&p.dedup_key()) {
+                    continue;
+                }
+                let reason = fail_reason_by_hostport
+                    .get(p.key().as_str())
+                    .copied()
+                    .unwrap_or("validation_failed");
+                if let Err(e) = self.store.mark_failed_with_circuit(p, reason).await {
+                    tracing::warn!("failed to mark {} as failed: {e}", p.key());
                 }
             }
         }
+
+        tracing::info!(
+            pooled = pooled_count,
+            skipped_circuit_open,
+            dialed,
+            capped,
+            alive,
+            "revalidate cycle: pooled={pooled_count} skipped_circuit_open={skipped_circuit_open} dialed={dialed} capped={capped} alive={alive}"
+        );
 
         if self.capability.enabled
             && self.capability.test_on_revalidate
@@ -579,6 +643,67 @@ impl Scheduler {
     }
 }
 
+/// Outcome of revalidate candidate selection (filter + sort + budget).
+#[derive(Debug, Clone)]
+struct RevalidateSelection {
+    to_dial: Vec<Proxy>,
+    skipped_circuit_open: usize,
+    capped: usize,
+}
+
+/// Filter circuit-open proxies, sort oldest-first, and apply a global dial budget.
+///
+/// - Skip when [`circuit::is_circuit_open`] is true (half-open is included).
+/// - Sort by `last_check` ascending; `None` is treated as oldest.
+/// - `budget == 0` means unlimited (no cap).
+fn select_revalidate_batch(proxies: Vec<Proxy>, budget: usize) -> RevalidateSelection {
+    let mut skipped_circuit_open = 0usize;
+    let mut candidates = Vec::with_capacity(proxies.len());
+    for proxy in proxies {
+        if circuit::is_circuit_open(&proxy) {
+            skipped_circuit_open += 1;
+            continue;
+        }
+        candidates.push(proxy);
+    }
+
+    candidates.sort_by(|a, b| match (a.last_check, b.last_check) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(a_ts), Some(b_ts)) => a_ts.cmp(&b_ts),
+    });
+
+    if budget == 0 || candidates.len() <= budget {
+        return RevalidateSelection {
+            to_dial: candidates,
+            skipped_circuit_open,
+            capped: 0,
+        };
+    }
+
+    let capped = candidates.len() - budget;
+    candidates.truncate(budget);
+    RevalidateSelection {
+        to_dial: candidates,
+        skipped_circuit_open,
+        capped,
+    }
+}
+
+/// Cap a fetch-admission batch to `budget` dials.
+///
+/// `budget == 0` means unlimited. Truncation preserves input order.
+fn cap_admission_batch(proxies: Vec<Proxy>, budget: usize) -> (Vec<Proxy>, usize) {
+    if budget == 0 || proxies.len() <= budget {
+        return (proxies, 0);
+    }
+    let capped = proxies.len() - budget;
+    let mut batch = proxies;
+    batch.truncate(budget);
+    (batch, capped)
+}
+
 fn fetcher_matches(fetcher: &dyn Fetcher, requested: &str) -> bool {
     fetcher.id().eq_ignore_ascii_case(requested) || fetcher.name().eq_ignore_ascii_case(requested)
 }
@@ -654,7 +779,7 @@ fn apply_source_quality_counts(
 mod tests {
     use super::*;
     use crate::fetcher::base::FetcherCircuitState;
-    use chrono::{Duration, Utc};
+    use chrono::{DateTime, Duration, Utc};
     use tokio::sync::mpsc;
 
     struct TestFetcher;
@@ -843,5 +968,116 @@ mod tests {
         assert_eq!(reports[0].validation_survival_rate, Some(2.0 / 3.0));
         assert_eq!(reports[1].unique, 0);
         assert_eq!(reports[1].validation_survival_rate, None);
+    }
+
+    fn sample_proxy(host: &str, last_check: Option<DateTime<Utc>>) -> Proxy {
+        let mut proxy = Proxy::new(host, 8080, Protocol::Http);
+        proxy.last_check = last_check;
+        proxy
+    }
+
+    #[test]
+    fn select_revalidate_batch_skips_circuit_open() {
+        let mut open = sample_proxy("1.1.1.1", None);
+        open.circuit_open = true;
+        open.circuit_open_until = Some(Utc::now() + Duration::seconds(600));
+
+        let closed = sample_proxy("2.2.2.2", None);
+        let selection = select_revalidate_batch(vec![open, closed], 100);
+
+        assert_eq!(selection.skipped_circuit_open, 1);
+        assert_eq!(selection.to_dial.len(), 1);
+        assert_eq!(selection.to_dial[0].host, "2.2.2.2");
+        assert_eq!(selection.capped, 0);
+    }
+
+    #[test]
+    fn select_revalidate_batch_includes_half_open() {
+        let mut half_open = sample_proxy("3.3.3.3", None);
+        half_open.circuit_open = true;
+        // recovery window already expired → half-open, not pure open
+        half_open.circuit_open_until = Some(Utc::now() - Duration::seconds(1));
+        assert!(circuit::is_half_open(&half_open));
+        assert!(!circuit::is_circuit_open(&half_open));
+
+        let selection = select_revalidate_batch(vec![half_open], 100);
+        assert_eq!(selection.skipped_circuit_open, 0);
+        assert_eq!(selection.to_dial.len(), 1);
+        assert_eq!(selection.to_dial[0].host, "3.3.3.3");
+    }
+
+    #[test]
+    fn select_revalidate_batch_prefers_oldest_last_check() {
+        let newest = sample_proxy("new", Some(Utc::now()));
+        let older = sample_proxy("old", Some(Utc::now() - Duration::seconds(3600)));
+        let never = sample_proxy("never", None);
+
+        let selection = select_revalidate_batch(vec![newest, older, never], 100);
+        let hosts: Vec<_> = selection.to_dial.iter().map(|p| p.host.as_str()).collect();
+        assert_eq!(hosts, vec!["never", "old", "new"]);
+    }
+
+    #[test]
+    fn select_revalidate_batch_applies_global_budget() {
+        let proxies: Vec<_> = (0..150)
+            .map(|i| sample_proxy(&format!("h{i}"), None))
+            .collect();
+        let selection = select_revalidate_batch(proxies, 100);
+        assert_eq!(selection.to_dial.len(), 100);
+        assert_eq!(selection.capped, 50);
+        assert_eq!(selection.skipped_circuit_open, 0);
+    }
+
+    #[test]
+    fn select_revalidate_batch_budget_is_shared_across_protocols() {
+        // 60 per protocol = 180 total; a per-protocol budget bug would dial 300
+        // (or 180 with three independent 100 caps). Global budget must be ≤ 100.
+        let mut proxies = Vec::with_capacity(180);
+        for protocol in [Protocol::Http, Protocol::Https, Protocol::Socks5] {
+            for i in 0..60 {
+                let mut proxy = Proxy::new(&format!("h{i}"), 8080, protocol);
+                proxy.last_check = None;
+                proxies.push(proxy);
+            }
+        }
+        let selection = select_revalidate_batch(proxies, 100);
+        assert_eq!(selection.to_dial.len(), 100);
+        assert_eq!(selection.capped, 80);
+        assert!(
+            selection.to_dial.len() <= 100,
+            "global budget must not expand to 3× per-protocol"
+        );
+    }
+
+    #[test]
+    fn select_revalidate_batch_budget_zero_is_unlimited() {
+        let proxies: Vec<_> = (0..150)
+            .map(|i| sample_proxy(&format!("h{i}"), None))
+            .collect();
+        let selection = select_revalidate_batch(proxies, 0);
+        assert_eq!(selection.to_dial.len(), 150);
+        assert_eq!(selection.capped, 0);
+    }
+
+    #[test]
+    fn cap_admission_batch_truncates_to_budget() {
+        let proxies: Vec<_> = (0..500)
+            .map(|i| sample_proxy(&format!("a{i}"), None))
+            .collect();
+        let (batch, capped) = cap_admission_batch(proxies, 200);
+        assert_eq!(batch.len(), 200);
+        assert_eq!(capped, 300);
+        assert_eq!(batch[0].host, "a0");
+        assert_eq!(batch[199].host, "a199");
+    }
+
+    #[test]
+    fn cap_admission_batch_budget_zero_is_unlimited() {
+        let proxies: Vec<_> = (0..50)
+            .map(|i| sample_proxy(&format!("a{i}"), None))
+            .collect();
+        let (batch, capped) = cap_admission_batch(proxies, 0);
+        assert_eq!(batch.len(), 50);
+        assert_eq!(capped, 0);
     }
 }

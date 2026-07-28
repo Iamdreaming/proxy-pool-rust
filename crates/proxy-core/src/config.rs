@@ -174,6 +174,8 @@ pub struct FetchersConfig {
 pub struct PoolSettings {
     #[serde(default = "default_fetch_interval")]
     pub fetch_interval_sec: u64,
+    /// Revalidate interval. Default 120s pairs with dial budgets to protect
+    /// home-modem NAT while keeping the free-pool dirty window bounded.
     #[serde(default = "default_validate_interval")]
     pub validate_interval_sec: u64,
     #[serde(default = "default_validate_concurrency")]
@@ -192,9 +194,17 @@ pub struct PoolSettings {
     pub score_weights: ScoreWeights,
     #[serde(default)]
     pub fetchers: FetchersConfig,
-    /// Max connection attempts per second (0 = unlimited).
+    /// Max connection attempts per second (0 = unlimited; dangerous on home NAT).
     #[serde(default = "default_pace_rate")]
     pub pace_rate_per_sec: f64,
+    /// Max outbound validation dials per revalidate cycle across all protocols.
+    /// `0` disables the cap (escape hatch; can exhaust home-modem NAT).
+    #[serde(default = "default_revalidate_max_dials")]
+    pub revalidate_max_dials_per_cycle: usize,
+    /// Max outbound validation dials per fetch admission batch.
+    /// `0` disables the cap (escape hatch; can exhaust home-modem NAT).
+    #[serde(default = "default_admission_max_dials")]
+    pub admission_max_dials_per_cycle: usize,
     /// Admission policy for multi-target validation.
     #[serde(default)]
     pub target_admission: TargetAdmissionConfig,
@@ -1034,13 +1044,15 @@ fn default_fetch_interval() -> u64 {
     300
 }
 fn default_validate_interval() -> u64 {
-    60
+    // 120s + dial budgets protect home NAT better than the prior 60s full-pool
+    // revalidate. Avoids reverting to 600s which widens the free-pool dirty window.
+    120
 }
 fn default_validate_concurrency() -> usize {
-    50
+    10
 }
 fn default_validate_timeout() -> u64 {
-    15
+    10
 }
 fn default_validate_target() -> String {
     "https://www.cloudflare.com/cdn-cgi/trace".into()
@@ -1049,7 +1061,13 @@ fn default_min_score() -> f64 {
     0.3
 }
 fn default_pace_rate() -> f64 {
-    10.0
+    2.0
+}
+fn default_revalidate_max_dials() -> usize {
+    100
+}
+fn default_admission_max_dials() -> usize {
+    200
 }
 fn default_optimizer_interval() -> u64 {
     21600
@@ -1356,7 +1374,39 @@ free_pool:
 
         // Empty FreePoolSettings is the only remaining shape.
         let _ = settings.free_pool;
-        assert_eq!(default_validate_interval(), 60);
+    }
+
+    #[test]
+    fn pool_validation_defaults_protect_home_modem_nat() {
+        // S3 modem-nat-exhaustion-guard defaults.
+        assert_eq!(default_validate_interval(), 120);
+        assert_eq!(default_validate_concurrency(), 10);
+        assert_eq!(default_validate_timeout(), 10);
+        assert!((default_pace_rate() - 2.0).abs() < f64::EPSILON);
+        assert_eq!(default_revalidate_max_dials(), 100);
+        assert_eq!(default_admission_max_dials(), 200);
+
+        let pool = PoolSettings::default();
+        assert_eq!(pool.validate_interval_sec, 120);
+        assert_eq!(pool.validate_concurrency, 10);
+        assert_eq!(pool.validate_timeout_sec, 10);
+        assert!((pool.pace_rate_per_sec - 2.0).abs() < f64::EPSILON);
+        assert_eq!(pool.revalidate_max_dials_per_cycle, 100);
+        assert_eq!(pool.admission_max_dials_per_cycle, 200);
+    }
+
+    #[test]
+    fn pool_dial_budget_fields_default_when_missing_from_yaml() {
+        let pool: PoolSettings = serde_yaml::from_str(
+            r#"
+validate_interval_sec: 90
+"#,
+        )
+        .expect("partial pool yaml must deserialize");
+
+        assert_eq!(pool.validate_interval_sec, 90);
+        assert_eq!(pool.revalidate_max_dials_per_cycle, 100);
+        assert_eq!(pool.admission_max_dials_per_cycle, 200);
     }
 
     #[test]

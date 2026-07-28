@@ -18,11 +18,15 @@ redis:
 
 pool:
   fetch_interval_sec: 300
-  # Revalidate interval. Code default is 60s (default_validate_interval).
-  # Longer values widen the dirty window for free_pool entries that go bad.
-  validate_interval_sec: 60
-  validate_concurrency: 50
-  validate_timeout_sec: 15
+  # Revalidate interval (code default 120s).
+  # Tradeoff vs dirty-window hardening (was 60s): dial budgets + circuit-open
+  # skip now hard-cap outbound NAT usage, so interval only loosens slightly
+  # instead of returning to 600s and widening free_pool dirty windows.
+  # Full-pool coverage ≈ ceil(active_non_open / revalidate_max_dials) * interval.
+  validate_interval_sec: 120
+  # Keep concurrency low on home modem / CGNAT to avoid conntrack exhaustion.
+  validate_concurrency: 10
+  validate_timeout_sec: 10
   validate_target_url: "https://www.cloudflare.com/cdn-cgi/trace"
   # Optional strict multi-target admission. When set, a fetched proxy must pass
   # every target below before it is stored. Omit to keep validate_target_url.
@@ -41,7 +45,17 @@ pool:
   #   quorum  — any target passing admits the proxy (default)
   #   strict  — all targets must pass for admission
   target_admission: quorum
-  pace_rate_per_sec: 10      # 0 = unlimited; 10 recommended to avoid socket exhaustion
+  # Outbound dial rate limit. 0 = unlimited (DANGEROUS on home NAT / light
+  # routers — can fill conntrack and freeze the modem). Default 2/s is
+  # conservative for residential links; raise only when upstream capacity allows.
+  pace_rate_per_sec: 2
+  # Global revalidate dial budget across http/https/socks5 per cycle.
+  # 0 = unlimited (escape hatch; can exhaust home-modem NAT). Unchecked
+  # candidates stay for later cycles (oldest last_check first).
+  revalidate_max_dials_per_cycle: 100
+  # Fetch admission dial budget per batch. 0 = unlimited (escape hatch).
+  # Truncated free-list candidates are dropped this cycle and may reappear later.
+  admission_max_dials_per_cycle: 200
   score_weights:
     latency: 0.5
     success: 0.3
