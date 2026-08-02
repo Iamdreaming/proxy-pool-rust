@@ -177,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
         Some(balancer.clone()),
         router,
         geoip,
+        settings.gateway.sticky_session.clone(),
     ));
 
     // Build API

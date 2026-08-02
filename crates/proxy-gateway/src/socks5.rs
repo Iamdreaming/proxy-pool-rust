@@ -2,7 +2,8 @@
 
 use crate::upstream::{UPSTREAM_CONNECT_TIMEOUT, connect_to_upstream_with_timeout};
 use proxy_core::route_debug::{
-    GatewayAttemptStatus, GatewayRouteProtocol, RouteExit, Upstream, UpstreamSelector,
+    GatewayAttemptStatus, GatewayRouteProtocol, RouteExit, StickyContext, Upstream,
+    UpstreamSelector,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,9 +13,10 @@ use tokio::net::TcpStream;
 /// Handle a SOCKS5 connection.
 pub async fn handle(
     mut stream: TcpStream,
-    _client_addr: SocketAddr,
+    client_addr: SocketAddr,
     selector: Arc<UpstreamSelector>,
 ) -> anyhow::Result<()> {
+    let client_ip = client_addr.ip().to_string();
     // --- Phase 1: Method selection ---
     let mut buf = [0u8; 2];
     stream.read_exact(&mut buf).await?;
@@ -93,7 +95,12 @@ pub async fn handle(
 
     // --- Phase 3: Upstream selection ---
     let host = target_addr.split(':').next().unwrap_or(&target_addr);
-    let selection = selector.select_with_trace(host, "socks5").await;
+    let sticky_ctx = StickyContext {
+        client_ip: &client_ip,
+    };
+    let selection = selector
+        .select_sticky(host, "socks5", Some(sticky_ctx))
+        .await;
     let metrics = selector.metrics();
     for candidate in &selection.upstream_candidates {
         if matches!(candidate.upstream, Upstream::NoProxy) {
@@ -119,7 +126,11 @@ pub async fn handle(
                     GatewayAttemptStatus::Success,
                 );
                 selector
-                    .record_upstream_attempt(&candidate.upstream, GatewayAttemptStatus::Success)
+                    .record_upstream_attempt_sticky(
+                        &candidate.upstream,
+                        GatewayAttemptStatus::Success,
+                        Some(&sticky_ctx),
+                    )
                     .await;
                 let local_addr = remote.local_addr().unwrap_or("0.0.0.0:0".parse().unwrap());
                 let reply = socks5_reply_from_addr(0x00, &local_addr);
@@ -134,7 +145,11 @@ pub async fn handle(
                     GatewayAttemptStatus::Failure,
                 );
                 selector
-                    .record_upstream_attempt(&candidate.upstream, GatewayAttemptStatus::Failure)
+                    .record_upstream_attempt_sticky(
+                        &candidate.upstream,
+                        GatewayAttemptStatus::Failure,
+                        Some(&sticky_ctx),
+                    )
                     .await;
                 tracing::warn!(
                     target = %target_addr,

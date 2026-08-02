@@ -4,6 +4,13 @@
 gateway:
   listen_host: "0.0.0.0"
   listen_port: 9080
+  # Experimental sticky sessions (MVP): pin each client source IP to the same
+  # free-pool node for the lease TTL, refreshing the lease on every hit.
+  # Disabled by default — zero behavioral impact when off. Only affects FreePool
+  # exit; Direct / WARP / Xray / NoProxy routing is unchanged.
+  # sticky_session:
+  #   enabled: true
+  #   ttl_secs: 300
 
 api:
   listen_host: "0.0.0.0"

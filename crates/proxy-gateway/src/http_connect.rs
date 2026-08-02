@@ -2,7 +2,8 @@
 
 use crate::upstream::{UPSTREAM_CONNECT_TIMEOUT, connect_to_upstream_with_timeout};
 use proxy_core::route_debug::{
-    GatewayAttemptStatus, GatewayRouteProtocol, RouteExit, Upstream, UpstreamSelector,
+    GatewayAttemptStatus, GatewayRouteProtocol, RouteExit, StickyContext, Upstream,
+    UpstreamSelector,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,9 +13,10 @@ use tokio::net::TcpStream;
 /// Handle an HTTP CONNECT request.
 pub async fn handle(
     mut stream: TcpStream,
-    _client_addr: SocketAddr,
+    client_addr: SocketAddr,
     selector: Arc<UpstreamSelector>,
 ) -> anyhow::Result<()> {
+    let client_ip = client_addr.ip().to_string();
     // Read the CONNECT request line
     let mut buf = vec![0u8; 4096];
     let n = stream.read(&mut buf).await?;
@@ -30,7 +32,7 @@ pub async fn handle(
     let first_line = request.lines().next().unwrap_or("");
     if !first_line.starts_with("CONNECT ") {
         // Not a CONNECT request — treat it as a forward proxy request.
-        return handle_forward(stream, &buf[..n], &request, selector).await;
+        return handle_forward(stream, &buf[..n], &request, &client_ip, selector).await;
     }
 
     let target = first_line
@@ -46,7 +48,10 @@ pub async fn handle(
     }
 
     let host = target.split(':').next().unwrap_or(&target);
-    let selection = selector.select_with_trace(host, "http").await;
+    let sticky_ctx = StickyContext {
+        client_ip: &client_ip,
+    };
+    let selection = selector.select_sticky(host, "http", Some(sticky_ctx)).await;
     let metrics = selector.metrics();
     for candidate in &selection.upstream_candidates {
         if matches!(candidate.upstream, Upstream::NoProxy) {
@@ -72,7 +77,11 @@ pub async fn handle(
                     GatewayAttemptStatus::Success,
                 );
                 selector
-                    .record_upstream_attempt(&candidate.upstream, GatewayAttemptStatus::Success)
+                    .record_upstream_attempt_sticky(
+                        &candidate.upstream,
+                        GatewayAttemptStatus::Success,
+                        Some(&sticky_ctx),
+                    )
                     .await;
                 let resp = "HTTP/1.1 200 Connection Established\r\n\r\n";
                 stream.write_all(resp.as_bytes()).await?;
@@ -86,7 +95,11 @@ pub async fn handle(
                     GatewayAttemptStatus::Failure,
                 );
                 selector
-                    .record_upstream_attempt(&candidate.upstream, GatewayAttemptStatus::Failure)
+                    .record_upstream_attempt_sticky(
+                        &candidate.upstream,
+                        GatewayAttemptStatus::Failure,
+                        Some(&sticky_ctx),
+                    )
                     .await;
                 tracing::warn!(
                     target = %target,
@@ -116,6 +129,7 @@ async fn handle_forward(
     mut client: TcpStream,
     raw: &[u8],
     request: &str,
+    client_ip: &str,
     selector: Arc<UpstreamSelector>,
 ) -> anyhow::Result<()> {
     // Extract method, absolute URL, and HTTP version from the request line.
@@ -176,7 +190,8 @@ async fn handle_forward(
     let header_end = request.find("\r\n\r\n").map(|i| i + 4).unwrap_or(raw.len());
     let body_in_buf = &raw[header_end.min(raw.len())..];
 
-    let selection = selector.select_with_trace(host, "http").await;
+    let sticky_ctx = StickyContext { client_ip };
+    let selection = selector.select_sticky(host, "http", Some(sticky_ctx)).await;
     let metrics = selector.metrics();
 
     for candidate in &selection.upstream_candidates {
@@ -203,7 +218,11 @@ async fn handle_forward(
                     GatewayAttemptStatus::Success,
                 );
                 selector
-                    .record_upstream_attempt(&candidate.upstream, GatewayAttemptStatus::Success)
+                    .record_upstream_attempt_sticky(
+                        &candidate.upstream,
+                        GatewayAttemptStatus::Success,
+                        Some(&sticky_ctx),
+                    )
                     .await;
 
                 if let Err(e) = remote.write_all(rewritten.as_bytes()).await {
@@ -227,7 +246,11 @@ async fn handle_forward(
                     GatewayAttemptStatus::Failure,
                 );
                 selector
-                    .record_upstream_attempt(&candidate.upstream, GatewayAttemptStatus::Failure)
+                    .record_upstream_attempt_sticky(
+                        &candidate.upstream,
+                        GatewayAttemptStatus::Failure,
+                        Some(&sticky_ctx),
+                    )
                     .await;
                 tracing::warn!(
                     target = %target,
