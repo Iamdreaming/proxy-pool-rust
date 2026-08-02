@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 8
-- **Last Active**: 2026-07-28
+- **Total Sessions**: 9
+- **Last Active**: 2026-08-02
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~333 | Active |
+| `journal-1.md` | ~371 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 9 | 2026-08-02 | Sticky Session MVP：源 IP → FreePool 固定节点选路 | `ae5dfc4`, `eae083e`, `ad1f17a`, `2ec29f7`, `7149228` | `main` |
 | 8 | 2026-07-28 | 光猫 NAT 耗尽防护：验证拨号预算 | `57cefc8`, `832cbb3` | `main` |
 | 7 | 2026-07-18 | 过程债专项收敛 | `4e35d88` | `main` |
 | 6 | 2026-07-18 | Scenario quality tiers closeout | `45e808d`, `550dd83` | `main` |

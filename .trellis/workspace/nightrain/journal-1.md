@@ -331,3 +331,41 @@ Closed scenario-quality-tiers: any/standard/premium exit tables, dual-parse rout
 ### Next Steps
 
 - None - task complete
+
+
+## Session 9: Sticky Session MVP：源 IP → FreePool 固定节点选路
+
+**Date**: 2026-08-02
+**Task**: Sticky Session MVP：源 IP → FreePool 固定节点选路
+**Package**: proxy-core
+**Branch**: `main`
+
+### Summary
+
+调研 Resin(Go) 后借鉴 sticky routing，落地最小 MVP：源 IP → 固定 FreePool 池节点。Redis lease(sticky:lease:{ip}, TTL 300s, 滑动续期)，StickyLeaseStore trait + ProxyStore 实现(fail-open)；UpstreamSelector.select_sticky/record_upstream_attempt_sticky + apply_sticky_free_pool(Refresh/New/Released/Noop)；仅影响 FreePool exit，enabled=false 默认零影响；http_connect/socks5 handler 传 ctx。16 sticky 测试全绿 + 498 tests passed + clippy 零警告。新增 proxy-core spec sticky-session.md + Redis-gated 测试并发竞态教训。
+
+### Main Changes
+
+(Add details)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `ae5dfc4` | (see git log) |
+| `eae083e` | (see git log) |
+| `ad1f17a` | (see git log) |
+| `2ec29f7` | (see git log) |
+| `7149228` | (see git log) |
+
+### Testing
+
+- [OK] (Add test results)
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
