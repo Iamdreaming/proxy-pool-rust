@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/proxy-core/backend/quality-guidelines.md", "reason": "check 代理质量检查的核心规范"}
+{"file": ".trellis/spec/proxy-core/backend/error-handling.md", "reason": "check 错误处理审查基线"}
+{"file": ".trellis/spec/proxy-core/backend/logging-guidelines.md", "reason": "check 日志约定审查基线"}
+{"file": ".trellis/spec/proxy-gateway/backend/quality-guidelines.md", "reason": "check gateway 代码质量审查基线"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "check 时避免重复模式的思考指引"}
