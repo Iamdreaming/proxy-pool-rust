@@ -356,16 +356,7 @@ impl SubscriptionOpsHandle {
         };
         let report = {
             let mut source = self.source.lock().await;
-            run_entry(
-                &entry,
-                &mut source,
-                &self.store,
-                &self.pending,
-                &self.validator,
-                &self.admit,
-                mode,
-            )
-            .await
+            self.exec_entry(&entry, &mut source, mode).await
         };
         self.state.update_report(report.clone()).await;
         Ok(Some(report))
@@ -379,20 +370,29 @@ impl SubscriptionOpsHandle {
         let mut reports = Vec::with_capacity(entries.len());
         let mut source = self.source.lock().await;
         for entry in entries {
-            let report = run_entry(
-                &entry,
-                &mut source,
-                &self.store,
-                &self.pending,
-                &self.validator,
-                &self.admit,
-                mode,
-            )
-            .await;
+            let report = self.exec_entry(&entry, &mut source, mode).await;
             self.state.update_report(report.clone()).await;
             reports.push(report);
         }
         reports
+    }
+
+    async fn exec_entry(
+        &self,
+        entry: &SubscriptionSourceEntry,
+        source: &mut SubscriptionSource,
+        mode: SubscriptionRefreshMode,
+    ) -> SubscriptionSourceReport {
+        run_entry(
+            entry,
+            source,
+            &self.store,
+            &self.pending,
+            &self.validator,
+            &self.admit,
+            mode,
+        )
+        .await
     }
 
     /// Perform check-in + renewal across all registered airport accounts.
@@ -682,16 +682,12 @@ async fn run_entry(
         // Validate-then-admit: only store Basic proxies that pass pool validation.
         let survivors =
             validate_and_classify_basics(&staged_basics, validator, admit, &mut report).await;
-        for proxy in &survivors {
-            let display_url = staged_basics
-                .iter()
-                .find(|(candidate, _)| candidate.dedup_key() == proxy.dedup_key())
-                .map(|(_, url)| url.clone());
+        for (proxy, display_url) in &survivors {
             match store.add(proxy).await {
                 Ok(()) => report.stored_basic += 1,
                 Err(e) => report.errors.push(SubscriptionSourceError {
                     stage: "store_basic".into(),
-                    url: display_url,
+                    url: Some(display_url.clone()),
                     message: e.to_string(),
                 }),
             }
@@ -729,24 +725,31 @@ async fn run_entry(
 
 /// Validate staged Basic proxies and record failures with stage `validate_basic`.
 ///
-/// Returns only the updated alive proxies (with validation fields written by the
-/// validator). Callers must `store.add` these survivors — never the pre-validate copies.
+/// Returns validated survivors paired with their source display URL so callers can
+/// `store.add` without re-scanning staged rows. Duplicates are validated once.
 async fn validate_and_classify_basics(
     staged_basics: &[(Proxy, String)],
     validator: &Validator,
     admit: &BasicAdmitConfig,
     report: &mut SubscriptionSourceReport,
-) -> Vec<Proxy> {
+) -> Vec<(Proxy, String)> {
     if staged_basics.is_empty() {
         return Vec::new();
     }
 
-    let candidates: Vec<Proxy> = staged_basics
-        .iter()
-        .map(|(proxy, _)| proxy.clone())
-        .collect();
-    let alive = validator
-        .validate_many_against_targets(
+    // First occurrence wins for display_url; skip duplicate identities before probing.
+    let mut url_by_dedup = HashMap::with_capacity(staged_basics.len());
+    let mut candidates = Vec::with_capacity(staged_basics.len());
+    for (proxy, display_url) in staged_basics {
+        let dedup = proxy.dedup_key();
+        if let std::collections::hash_map::Entry::Vacant(slot) = url_by_dedup.entry(dedup) {
+            slot.insert(display_url.clone());
+            candidates.push(proxy.clone());
+        }
+    }
+
+    let outcomes = validator
+        .validate_many_with_results(
             &candidates,
             &admit.targets,
             admit.concurrency,
@@ -754,26 +757,40 @@ async fn validate_and_classify_basics(
         )
         .await;
 
-    record_basic_validation_failures(staged_basics, &alive, report);
-    alive
-}
+    let mut survivors = Vec::with_capacity(outcomes.len());
+    let mut alive_dedup = HashSet::with_capacity(outcomes.len());
+    // Multi-target outcomes key by host:port (`Proxy::key`); keep fail reasons there.
+    let mut fail_msg_by_hostport = HashMap::new();
 
-/// Push `validate_basic` errors for staged candidates missing from the alive set.
-fn record_basic_validation_failures(
-    staged_basics: &[(Proxy, String)],
-    alive: &[Proxy],
-    report: &mut SubscriptionSourceReport,
-) {
-    let alive_keys: HashSet<String> = alive.iter().map(|proxy| proxy.dedup_key()).collect();
-    for (proxy, display_url) in staged_basics {
-        if !alive_keys.contains(&proxy.dedup_key()) {
-            report.errors.push(SubscriptionSourceError {
-                stage: "validate_basic".into(),
-                url: Some(display_url.clone()),
-                message: "basic proxy failed admission validation".into(),
-            });
+    for outcome in outcomes {
+        if let Some(proxy) = outcome.alive_proxy {
+            let dedup = proxy.dedup_key();
+            let display_url = url_by_dedup.get(&dedup).cloned().unwrap_or_default();
+            alive_dedup.insert(dedup);
+            survivors.push((proxy, display_url));
+        } else if let Some(message) = outcome.error_message {
+            fail_msg_by_hostport.insert(outcome.proxy_key, message);
         }
     }
+
+    for proxy in &candidates {
+        let dedup = proxy.dedup_key();
+        if alive_dedup.contains(&dedup) {
+            continue;
+        }
+        let display_url = url_by_dedup.get(&dedup).cloned().unwrap_or_default();
+        let message = fail_msg_by_hostport
+            .get(&proxy.key())
+            .cloned()
+            .unwrap_or_else(|| "basic proxy failed admission validation".into());
+        report.errors.push(SubscriptionSourceError {
+            stage: "validate_basic".into(),
+            url: Some(display_url),
+            message,
+        });
+    }
+
+    survivors
 }
 
 fn empty_report(
@@ -1477,71 +1494,6 @@ mod tests {
         assert_eq!(admit.targets[0].url, "https://one.example/check");
     }
 
-    #[test]
-    fn test_record_basic_validation_failures_marks_dead_only() {
-        let alive = Proxy::new("1.1.1.1", 8080, Protocol::Http);
-        let dead = Proxy::new("2.2.2.2", 8080, Protocol::Http);
-        let staged = vec![
-            (alive.clone(), "https://src/a".into()),
-            (dead, "https://src/b".into()),
-        ];
-        let mut report = empty_report(
-            test_descriptor(),
-            SubscriptionRefreshMode::Apply,
-            Utc::now(),
-        );
-
-        record_basic_validation_failures(&staged, &[alive], &mut report);
-
-        assert_eq!(report.errors.len(), 1);
-        assert_eq!(report.errors[0].stage, "validate_basic");
-        assert_eq!(report.errors[0].url.as_deref(), Some("https://src/b"));
-        // stored_basic is only incremented on successful store.add of survivors.
-        assert_eq!(report.stored_basic, 0);
-    }
-
-    #[test]
-    fn test_admit_success_path_counts_only_survivors() {
-        // Simulates post-validation store accounting: only survivors increase
-        // stored_basic; dead candidates never reach store.add.
-        let mut s1 = Proxy::new("10.0.0.1", 1080, Protocol::Socks5);
-        s1.last_check = Some(Utc::now());
-        s1.success_count = 1;
-        let mut s2 = Proxy::new("10.0.0.2", 1080, Protocol::Socks5);
-        s2.last_check = Some(Utc::now());
-        s2.success_count = 1;
-        let survivors = vec![s1.clone(), s2.clone()];
-        let staged = vec![
-            (s1, "https://src/a".into()),
-            (s2, "https://src/b".into()),
-            (
-                Proxy::new("10.0.0.3", 1080, Protocol::Socks5),
-                "https://src/c".into(),
-            ),
-        ];
-        let mut report = empty_report(
-            test_descriptor(),
-            SubscriptionRefreshMode::Apply,
-            Utc::now(),
-        );
-        record_basic_validation_failures(&staged, &survivors, &mut report);
-
-        // Only one dead candidate is reported.
-        assert_eq!(report.errors.len(), 1);
-        assert_eq!(report.errors[0].stage, "validate_basic");
-
-        // Admission accounting mirrors "store only survivors".
-        let admitted = survivors.len();
-        assert_eq!(admitted, 2);
-        report.stored_basic = admitted;
-        assert_eq!(report.stored_basic, 2);
-        assert!(
-            staged
-                .iter()
-                .any(|(p, _)| !survivors.iter().any(|s| s.dedup_key() == p.dedup_key()))
-        );
-    }
-
     #[tokio::test]
     async fn test_validate_and_classify_basics_rejects_unreachable() {
         // Unreachable proxies against a short-timeout target must not be admitted.
@@ -1551,10 +1503,17 @@ mod tests {
             concurrency: 2,
             admission: TargetAdmission::Quorum,
         };
-        let staged = vec![(
-            Proxy::new("203.0.113.10", 8080, Protocol::Http),
-            "https://sub.example/basic".into(),
-        )];
+        let staged = vec![
+            (
+                Proxy::new("203.0.113.10", 8080, Protocol::Http),
+                "https://sub.example/basic".into(),
+            ),
+            // Duplicate identity must not produce a second probe or second error.
+            (
+                Proxy::new("203.0.113.10", 8080, Protocol::Http),
+                "https://sub.example/dup".into(),
+            ),
+        ];
         let mut report = empty_report(
             test_descriptor(),
             SubscriptionRefreshMode::Apply,
@@ -1566,11 +1525,20 @@ mod tests {
 
         assert!(survivors.is_empty());
         assert_eq!(report.stored_basic, 0);
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|error| error.stage == "validate_basic")
+        let validate_errors: Vec<_> = report
+            .errors
+            .iter()
+            .filter(|error| error.stage == "validate_basic")
+            .collect();
+        assert_eq!(validate_errors.len(), 1);
+        assert_eq!(
+            validate_errors[0].url.as_deref(),
+            Some("https://sub.example/basic")
+        );
+        // Prefer concrete validator reason over the generic fallback when available.
+        assert_ne!(
+            validate_errors[0].message,
+            "basic proxy failed admission validation"
         );
     }
 
