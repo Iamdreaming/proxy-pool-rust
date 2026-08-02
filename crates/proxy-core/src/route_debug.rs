@@ -2,10 +2,11 @@
 
 use crate::capability::{CapabilityStore, CapabilityTag};
 use crate::circuit;
+use crate::config::StickySessionSettings;
 use crate::geoip::GeoIPLookup;
 use crate::models::{EncryptedProxyState, Protocol, Proxy, WarpInstance};
 use crate::router::{QualityTier, RouteMatch, Router};
-use crate::store::ProxyStore;
+use crate::store::{ProxyStore, StickyLeaseStore};
 use crate::warp::balancer::WarpBalancer;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -200,6 +201,16 @@ pub struct RouteSelection {
     pub upstream_candidates: Vec<RouteUpstreamCandidate>,
 }
 
+/// Client identity for sticky session selection.
+///
+/// The gateway derives this from the TCP peer address; the selector only uses
+/// it when sticky sessions are enabled.
+#[derive(Debug, Clone, Copy)]
+pub struct StickyContext<'a> {
+    /// Client source IP used as the sticky lease key.
+    pub client_ip: &'a str,
+}
+
 /// Gateway protocol labels used for metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayRouteProtocol {
@@ -356,6 +367,8 @@ pub struct UpstreamSelector {
     pool_proxy_failed_until: Arc<RwLock<HashMap<String, Instant>>>,
     xray_failed_until: Arc<RwLock<HashMap<u16, Instant>>>,
     cap_store: CapabilityStore,
+    sticky_lease_store: Arc<dyn StickyLeaseStore>,
+    sticky_settings: StickySessionSettings,
 }
 
 impl UpstreamSelector {
@@ -365,6 +378,7 @@ impl UpstreamSelector {
         balancer: Option<Arc<WarpBalancer>>,
         router: Option<Arc<Router>>,
         geoip: Option<Arc<Mutex<GeoIPLookup>>>,
+        sticky_settings: StickySessionSettings,
     ) -> Self {
         Self::with_metrics(
             store,
@@ -372,6 +386,7 @@ impl UpstreamSelector {
             router,
             geoip,
             Arc::new(GatewayRouteMetrics::new()),
+            sticky_settings,
         )
     }
 
@@ -382,8 +397,10 @@ impl UpstreamSelector {
         router: Option<Arc<Router>>,
         geoip: Option<Arc<Mutex<GeoIPLookup>>>,
         metrics: Arc<GatewayRouteMetrics>,
+        sticky_settings: StickySessionSettings,
     ) -> Self {
         let cap_store = CapabilityStore::new(store.raw_conn());
+        let sticky_lease_store: Arc<dyn StickyLeaseStore> = store.clone();
         Self {
             store,
             balancer,
@@ -393,6 +410,8 @@ impl UpstreamSelector {
             pool_proxy_failed_until: Arc::new(RwLock::new(HashMap::new())),
             xray_failed_until: Arc::new(RwLock::new(HashMap::new())),
             cap_store,
+            sticky_lease_store,
+            sticky_settings,
         }
     }
 
@@ -506,13 +525,71 @@ impl UpstreamSelector {
         }
     }
 
+    /// Record a gateway attempt and, when sticky sessions are enabled and a
+    /// free-pool proxy connection fails, release the client's lease so the next
+    /// request re-binds to a healthy node.
+    pub async fn record_upstream_attempt_sticky(
+        &self,
+        upstream: &Upstream,
+        status: GatewayAttemptStatus,
+        ctx: Option<&StickyContext<'_>>,
+    ) {
+        self.record_upstream_attempt(upstream, status).await;
+        if self.sticky_settings.enabled
+            && let Some(ctx) = ctx
+            && matches!(upstream, Upstream::Proxy(_))
+            && matches!(status, GatewayAttemptStatus::Failure)
+        {
+            if let Err(e) = self
+                .sticky_lease_store
+                .del_sticky_lease(ctx.client_ip)
+                .await
+            {
+                tracing::debug!(
+                    client_ip = ctx.client_ip,
+                    error = %e,
+                    "sticky lease release after proxy failure failed"
+                );
+            } else {
+                tracing::debug!(
+                    client_ip = ctx.client_ip,
+                    "sticky lease released after free-pool proxy failure"
+                );
+            }
+        }
+    }
+
     /// Select an upstream for the given host and protocol.
     pub async fn select(&self, host: &str, protocol: &str) -> Upstream {
-        self.select_with_trace(host, protocol).await.upstream
+        self.select_inner(host, protocol, None).await.upstream
     }
 
     /// Select an upstream and include a full route decision trace.
     pub async fn select_with_trace(&self, host: &str, protocol: &str) -> RouteSelection {
+        self.select_inner(host, protocol, None).await
+    }
+
+    /// Select an upstream, honoring sticky-session leases for `ctx`.
+    ///
+    /// When sticky sessions are disabled, or `ctx` is `None`, this is exactly
+    /// [`Self::select_with_trace`]. When enabled and a client context is given,
+    /// a FreePool selection prefers the client's previously bound node and
+    /// refreshes its lease.
+    pub async fn select_sticky(
+        &self,
+        host: &str,
+        protocol: &str,
+        ctx: Option<StickyContext<'_>>,
+    ) -> RouteSelection {
+        self.select_inner(host, protocol, ctx).await
+    }
+
+    async fn select_inner(
+        &self,
+        host: &str,
+        protocol: &str,
+        sticky: Option<StickyContext<'_>>,
+    ) -> RouteSelection {
         let protocol = normalize_protocol(protocol);
         let plan = self.build_plan(host).await;
         let mut candidates = Vec::new();
@@ -520,7 +597,9 @@ impl UpstreamSelector {
         let mut selected = None;
 
         for exit in plan.exits.iter().copied() {
-            let resolved = self.resolve_exit(exit, &protocol, host).await;
+            let resolved = self
+                .resolve_exit(exit, &protocol, host, sticky.as_ref())
+                .await;
             let source = plan.matched_reason.clone();
             match resolved {
                 ResolvedExit::Available { upstreams } => {
@@ -706,7 +785,13 @@ impl UpstreamSelector {
         }
     }
 
-    async fn resolve_exit(&self, exit: RouteExit, protocol: &str, host: &str) -> ResolvedExit {
+    async fn resolve_exit(
+        &self,
+        exit: RouteExit,
+        protocol: &str,
+        host: &str,
+        sticky: Option<&StickyContext<'_>>,
+    ) -> ResolvedExit {
         match exit {
             RouteExit::Direct => ResolvedExit::Available {
                 upstreams: vec![ResolvedUpstream {
@@ -723,6 +808,30 @@ impl UpstreamSelector {
                         reason: "no pool proxy available".into(),
                     }
                 } else {
+                    // Sticky sessions only affect the FreePool exit and only when
+                    // enabled with a client context; otherwise selection is unchanged.
+                    let proxies = if self.sticky_settings.enabled {
+                        if let Some(ctx) = sticky {
+                            let (proxies, plan) = apply_sticky_free_pool(
+                                self.sticky_lease_store.as_ref(),
+                                ctx.client_ip,
+                                proxies,
+                                self.sticky_settings.ttl_secs,
+                            )
+                            .await;
+                            tracing::debug!(
+                                client_ip = ctx.client_ip,
+                                reason = ?plan.reason,
+                                bound = plan.bound.as_deref(),
+                                "sticky session applied to free-pool selection"
+                            );
+                            proxies
+                        } else {
+                            proxies
+                        }
+                    } else {
+                        proxies
+                    };
                     ResolvedExit::Available {
                         upstreams: proxies
                             .into_iter()
@@ -914,6 +1023,135 @@ impl UpstreamSelector {
             }
         }
     }
+}
+
+/// Why a sticky-session lease was applied (or not) during free-pool selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickyReason {
+    /// The client was already bound to an eligible proxy: reordered to front
+    /// and the lease TTL was refreshed.
+    Refresh,
+    /// No lease existed: the client was bound to the first eligible candidate.
+    New,
+    /// The previous binding was stale (proxy no longer eligible): released and
+    /// rebound to the current first candidate.
+    Released,
+    /// Sticky was not applied: disabled, no client context, or no candidates.
+    Noop,
+}
+
+/// Outcome of applying a sticky session to a free-pool selection.
+#[derive(Debug, Clone)]
+pub struct StickyPlan {
+    /// What happened to the client's lease.
+    pub reason: StickyReason,
+    /// Dedup key (`protocol:host:port`) the client is now bound to, if any.
+    pub bound: Option<String>,
+}
+
+/// Move the sticky-bound proxy (when still among `candidates`) to the front.
+///
+/// Returns the (possibly reordered) candidate list and whether the bound proxy
+/// was found. When `bound` is `None` or absent from `candidates`, the list is
+/// returned unchanged.
+fn sticky_reorder(candidates: Vec<Proxy>, bound: Option<&str>) -> (Vec<Proxy>, bool) {
+    let Some(bound) = bound else {
+        return (candidates, false);
+    };
+    let Some(pos) = candidates.iter().position(|p| p.dedup_key() == bound) else {
+        return (candidates, false);
+    };
+    let mut out = candidates;
+    let pinned = out.remove(pos);
+    out.insert(0, pinned);
+    (out, true)
+}
+
+/// Apply a sticky session to a free-pool candidate list.
+///
+/// Reads the client's lease (fail-open on Redis errors), reorders candidates to
+/// honor a still-eligible binding, refreshes or writes the lease, and returns
+/// the ordered candidates plus a [`StickyPlan`] describing what happened.
+async fn apply_sticky_free_pool(
+    lease_store: &dyn StickyLeaseStore,
+    client_ip: &str,
+    candidates: Vec<Proxy>,
+    ttl_secs: u64,
+) -> (Vec<Proxy>, StickyPlan) {
+    if candidates.is_empty() {
+        return (
+            candidates,
+            StickyPlan {
+                reason: StickyReason::Noop,
+                bound: None,
+            },
+        );
+    }
+
+    let bound = match lease_store.get_sticky_lease(client_ip).await {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::debug!(
+                client_ip,
+                error = %e,
+                "sticky lease get failed; continuing without sticky"
+            );
+            None
+        }
+    };
+
+    let (reordered, found) = sticky_reorder(candidates, bound.as_deref());
+    if let Some(bound_key) = bound {
+        if found {
+            // Sliding renewal: refresh the TTL on every sticky hit.
+            if let Err(e) = lease_store
+                .set_sticky_lease(client_ip, &bound_key, ttl_secs)
+                .await
+            {
+                tracing::debug!(client_ip, error = %e, "sticky lease refresh failed");
+            }
+            return (
+                reordered,
+                StickyPlan {
+                    reason: StickyReason::Refresh,
+                    bound: Some(bound_key),
+                },
+            );
+        }
+        // The old binding is no longer eligible; release it and re-pin to the
+        // current first candidate so the client stays on one node.
+        if let Err(e) = lease_store.del_sticky_lease(client_ip).await {
+            tracing::debug!(client_ip, error = %e, "sticky stale lease release failed");
+        }
+        let bind = reordered.first().map(Proxy::dedup_key);
+        if let Some(key) = bind.as_deref()
+            && let Err(e) = lease_store.set_sticky_lease(client_ip, key, ttl_secs).await
+        {
+            tracing::debug!(client_ip, error = %e, "sticky lease rebind failed");
+        }
+        return (
+            reordered,
+            StickyPlan {
+                reason: StickyReason::Released,
+                bound: bind,
+            },
+        );
+    }
+
+    // No lease yet: pin this client to the first eligible candidate.
+    let bind = reordered.first().map(Proxy::dedup_key);
+    if let Some(key) = bind.as_deref()
+        && let Err(e) = lease_store.set_sticky_lease(client_ip, key, ttl_secs).await
+    {
+        tracing::debug!(client_ip, error = %e, "sticky lease bind failed");
+    }
+    (
+        reordered,
+        StickyPlan {
+            reason: StickyReason::New,
+            bound: bind,
+        },
+    )
 }
 
 struct RoutePlan {
@@ -1955,5 +2193,366 @@ groups:
 
         proxy.encrypted_state = None;
         assert!(!xray_cooldown_active(&proxy, &cooldowns, now));
+    }
+
+    // -- sticky session --
+
+    fn sticky_proxy(host: &str, port: u16) -> Proxy {
+        Proxy::new(host, port, Protocol::Http)
+    }
+
+    struct InMemoryStickyLeaseStore {
+        leases: tokio::sync::Mutex<HashMap<String, String>>,
+    }
+
+    impl InMemoryStickyLeaseStore {
+        fn new() -> Self {
+            Self {
+                leases: tokio::sync::Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StickyLeaseStore for InMemoryStickyLeaseStore {
+        async fn get_sticky_lease(&self, client_ip: &str) -> anyhow::Result<Option<String>> {
+            Ok(self.leases.lock().await.get(client_ip).cloned())
+        }
+
+        async fn set_sticky_lease(
+            &self,
+            client_ip: &str,
+            dedup_key: &str,
+            _ttl_secs: u64,
+        ) -> anyhow::Result<()> {
+            self.leases
+                .lock()
+                .await
+                .insert(client_ip.to_string(), dedup_key.to_string());
+            Ok(())
+        }
+
+        async fn del_sticky_lease(&self, client_ip: &str) -> anyhow::Result<()> {
+            self.leases.lock().await.remove(client_ip);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sticky_reorder_hit_moves_bound_to_front() {
+        let candidates = vec![
+            sticky_proxy("10.0.0.1", 8080),
+            sticky_proxy("10.0.0.2", 8080),
+            sticky_proxy("10.0.0.3", 8080),
+        ];
+        let (ordered, found) = sticky_reorder(candidates, Some("http:10.0.0.3:8080"));
+        assert!(found);
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(ordered[0].dedup_key(), "http:10.0.0.3:8080");
+    }
+
+    #[test]
+    fn sticky_reorder_miss_keeps_order() {
+        let candidates = vec![
+            sticky_proxy("10.0.0.1", 8080),
+            sticky_proxy("10.0.0.2", 8080),
+        ];
+        let (ordered, found) = sticky_reorder(candidates, Some("http:10.9.9.9:9999"));
+        assert!(!found);
+        assert_eq!(ordered[0].dedup_key(), "http:10.0.0.1:8080");
+    }
+
+    #[test]
+    fn sticky_reorder_no_bound_keeps_order() {
+        let candidates = vec![sticky_proxy("10.0.0.1", 8080)];
+        let (ordered, found) = sticky_reorder(candidates, None);
+        assert!(!found);
+        assert_eq!(ordered[0].dedup_key(), "http:10.0.0.1:8080");
+    }
+
+    #[test]
+    fn sticky_reorder_empty_keeps_empty() {
+        let (ordered, found) = sticky_reorder(Vec::new(), Some("http:10.0.0.1:8080"));
+        assert!(!found);
+        assert!(ordered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_sticky_free_pool_new_binds_first() {
+        let store = InMemoryStickyLeaseStore::new();
+        let candidates = vec![
+            sticky_proxy("10.0.0.1", 8080),
+            sticky_proxy("10.0.0.2", 8080),
+        ];
+        let (ordered, plan) = apply_sticky_free_pool(&store, "203.0.113.9", candidates, 300).await;
+        assert_eq!(plan.reason, StickyReason::New);
+        assert_eq!(plan.bound.as_deref(), Some("http:10.0.0.1:8080"));
+        assert_eq!(ordered[0].dedup_key(), "http:10.0.0.1:8080");
+        let lease = store.get_sticky_lease("203.0.113.9").await.unwrap();
+        assert_eq!(lease.as_deref(), Some("http:10.0.0.1:8080"));
+    }
+
+    #[tokio::test]
+    async fn apply_sticky_free_pool_refresh_keeps_binding() {
+        let store = InMemoryStickyLeaseStore::new();
+        store
+            .set_sticky_lease("203.0.113.9", "http:10.0.0.2:8080", 300)
+            .await
+            .unwrap();
+        let candidates = vec![
+            sticky_proxy("10.0.0.1", 8080),
+            sticky_proxy("10.0.0.2", 8080),
+        ];
+        let (ordered, plan) = apply_sticky_free_pool(&store, "203.0.113.9", candidates, 300).await;
+        assert_eq!(plan.reason, StickyReason::Refresh);
+        assert_eq!(plan.bound.as_deref(), Some("http:10.0.0.2:8080"));
+        assert_eq!(ordered[0].dedup_key(), "http:10.0.0.2:8080");
+        let lease = store.get_sticky_lease("203.0.113.9").await.unwrap();
+        assert_eq!(lease.as_deref(), Some("http:10.0.0.2:8080"));
+    }
+
+    #[tokio::test]
+    async fn apply_sticky_free_pool_released_when_stale() {
+        let store = InMemoryStickyLeaseStore::new();
+        store
+            .set_sticky_lease("203.0.113.9", "http:10.9.9.9:9999", 300)
+            .await
+            .unwrap();
+        let candidates = vec![
+            sticky_proxy("10.0.0.1", 8080),
+            sticky_proxy("10.0.0.2", 8080),
+        ];
+        let (ordered, plan) = apply_sticky_free_pool(&store, "203.0.113.9", candidates, 300).await;
+        assert_eq!(plan.reason, StickyReason::Released);
+        assert_eq!(plan.bound.as_deref(), Some("http:10.0.0.1:8080"));
+        assert_eq!(ordered[0].dedup_key(), "http:10.0.0.1:8080");
+        // Re-pinned to the current first candidate after the stale lease was dropped.
+        let lease = store.get_sticky_lease("203.0.113.9").await.unwrap();
+        assert_eq!(lease.as_deref(), Some("http:10.0.0.1:8080"));
+    }
+
+    #[tokio::test]
+    async fn apply_sticky_free_pool_noop_when_empty() {
+        let store = InMemoryStickyLeaseStore::new();
+        let (ordered, plan) = apply_sticky_free_pool(&store, "203.0.113.9", Vec::new(), 300).await;
+        assert!(ordered.is_empty());
+        assert_eq!(plan.reason, StickyReason::Noop);
+        assert_eq!(plan.bound, None);
+        assert_eq!(store.get_sticky_lease("203.0.113.9").await.unwrap(), None);
+    }
+
+    // Redis-gated selector integration tests. Skip gracefully when no local
+    // Redis is reachable so `cargo test` passes in CI without infra.
+
+    /// Stable per-label offset (1..=90) so concurrent tests never share candidate
+    /// hosts or lease keys.
+    fn sticky_label_offset(label: &str) -> u16 {
+        let mut h: u32 = 0;
+        for b in label.bytes() {
+            h = h.wrapping_mul(31).wrapping_add(u32::from(b));
+        }
+        ((h % 90) + 1) as u16
+    }
+
+    async fn sticky_redis_store(label: &str) -> Option<(Arc<ProxyStore>, String, Proxy, Proxy)> {
+        let Ok(client) = redis::Client::open("redis://127.0.0.1:6379/0") else {
+            return None;
+        };
+        let Ok(conn) = client.get_multiplexed_async_connection().await else {
+            return None;
+        };
+        let store = Arc::new(ProxyStore::new(
+            conn,
+            crate::config::ScoreWeights {
+                latency: 0.5,
+                success: 0.3,
+                anonymity: 0.2,
+            },
+            0.1,
+            circuit::CircuitBreakerConfig::default(),
+        ));
+        // Unique hosts per process *and* per test label: the third octet varies
+        // by process id, the last octet by label, so parallel tests in one
+        // process do not race on the same candidates.
+        let base = sticky_label_offset(label);
+        let pid = std::process::id();
+        let host_a = format!("10.250.{}.{}", (pid % 240) + 1, base);
+        let host_b = format!("10.250.{}.{}", (pid % 240) + 1, base + 90);
+        let a = Proxy::new(&host_a, 8080, Protocol::Http);
+        let b = Proxy::new(&host_b, 8080, Protocol::Http);
+        let _ = store.remove(&a).await;
+        let _ = store.remove(&b).await;
+        store.add(&a).await.ok()?;
+        store.add(&b).await.ok()?;
+        let client_ip = format!("test-sticky-select-{label}-{pid}");
+        let _ = store.del_sticky_lease(&client_ip).await;
+        Some((store, client_ip, a, b))
+    }
+
+    async fn sticky_cleanup(store: &ProxyStore, client_ip: &str, a: &Proxy, b: &Proxy) {
+        let _ = store.del_sticky_lease(client_ip).await;
+        let _ = store.remove(a).await;
+        let _ = store.remove(b).await;
+    }
+
+    #[tokio::test]
+    async fn select_sticky_pins_client_to_same_proxy_with_redis() {
+        let Some((store, client_ip, a, b)) = sticky_redis_store("pins").await else {
+            eprintln!(
+                "skipping select_sticky_pins_client_to_same_proxy_with_redis: no local Redis"
+            );
+            return;
+        };
+        let selector = UpstreamSelector::with_metrics(
+            store.clone(),
+            None,
+            None,
+            None,
+            Arc::new(GatewayRouteMetrics::new()),
+            StickySessionSettings {
+                enabled: true,
+                ttl_secs: 300,
+            },
+        );
+
+        let ctx = StickyContext {
+            client_ip: &client_ip,
+        };
+        let first = selector
+            .select_sticky("sticky-test.invalid", "http", Some(ctx))
+            .await;
+        let second = selector
+            .select_sticky("sticky-test.invalid", "http", Some(ctx))
+            .await;
+
+        let first_key = match first.upstream {
+            Upstream::Proxy(ref p) => Some(p.dedup_key()),
+            _ => None,
+        };
+        let second_key = match second.upstream {
+            Upstream::Proxy(ref p) => Some(p.dedup_key()),
+            _ => None,
+        };
+        assert!(first_key.is_some(), "expected a free-pool proxy selection");
+        assert_eq!(
+            first_key, second_key,
+            "sticky should pin the client to the same proxy across requests"
+        );
+        let lease = store.get_sticky_lease(&client_ip).await.unwrap();
+        assert_eq!(lease.as_deref(), first_key.as_deref());
+
+        sticky_cleanup(&store, &client_ip, &a, &b).await;
+    }
+
+    #[tokio::test]
+    async fn select_sticky_disabled_does_not_write_lease_with_redis() {
+        let Some((store, client_ip, a, b)) = sticky_redis_store("disabled").await else {
+            eprintln!(
+                "skipping select_sticky_disabled_does_not_write_lease_with_redis: no local Redis"
+            );
+            return;
+        };
+        let selector = UpstreamSelector::with_metrics(
+            store.clone(),
+            None,
+            None,
+            None,
+            Arc::new(GatewayRouteMetrics::new()),
+            StickySessionSettings::default(),
+        );
+
+        let ctx = StickyContext {
+            client_ip: &client_ip,
+        };
+        let _ = selector
+            .select_sticky("sticky-test.invalid", "http", Some(ctx))
+            .await;
+        assert_eq!(
+            store.get_sticky_lease(&client_ip).await.unwrap(),
+            None,
+            "sticky disabled must not write a lease"
+        );
+        sticky_cleanup(&store, &client_ip, &a, &b).await;
+    }
+
+    #[tokio::test]
+    async fn select_sticky_direct_exit_does_not_write_lease_with_redis() {
+        let Some((store, client_ip, a, b)) = sticky_redis_store("direct").await else {
+            eprintln!(
+                "skipping select_sticky_direct_exit_does_not_write_lease_with_redis: no local Redis"
+            );
+            return;
+        };
+        let selector = UpstreamSelector::with_metrics(
+            store.clone(),
+            None,
+            None,
+            None,
+            Arc::new(GatewayRouteMetrics::new()),
+            StickySessionSettings {
+                enabled: true,
+                ttl_secs: 300,
+            },
+        );
+
+        let ctx = StickyContext {
+            client_ip: &client_ip,
+        };
+        // github.com is a direct-reachable domain, so FreePool is never reached.
+        let selection = selector
+            .select_sticky("github.com", "http", Some(ctx))
+            .await;
+        assert!(matches!(selection.upstream, Upstream::Direct));
+        assert_eq!(
+            store.get_sticky_lease(&client_ip).await.unwrap(),
+            None,
+            "Direct exit must not write a sticky lease"
+        );
+        sticky_cleanup(&store, &client_ip, &a, &b).await;
+    }
+
+    #[tokio::test]
+    async fn record_upstream_attempt_sticky_failure_releases_lease_with_redis() {
+        let Some((store, client_ip, a, b)) = sticky_redis_store("failswitch").await else {
+            eprintln!(
+                "skipping record_upstream_attempt_sticky_failure_releases_lease_with_redis: no local Redis"
+            );
+            return;
+        };
+        let selector = UpstreamSelector::with_metrics(
+            store.clone(),
+            None,
+            None,
+            None,
+            Arc::new(GatewayRouteMetrics::new()),
+            StickySessionSettings {
+                enabled: true,
+                ttl_secs: 300,
+            },
+        );
+
+        let a_key = a.dedup_key();
+        store
+            .set_sticky_lease(&client_ip, &a_key, 300)
+            .await
+            .unwrap();
+
+        let ctx = StickyContext {
+            client_ip: &client_ip,
+        };
+        selector
+            .record_upstream_attempt_sticky(
+                &Upstream::Proxy(a.clone()),
+                GatewayAttemptStatus::Failure,
+                Some(&ctx),
+            )
+            .await;
+
+        assert_eq!(
+            store.get_sticky_lease(&client_ip).await.unwrap(),
+            None,
+            "a failed free-pool proxy attempt must release the client's sticky lease"
+        );
+        sticky_cleanup(&store, &client_ip, &a, &b).await;
     }
 }

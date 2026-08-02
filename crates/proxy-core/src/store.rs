@@ -423,6 +423,54 @@ impl ProxyStore {
         Ok(n > 0)
     }
 
+    /// Redis key for a sticky session lease (client source IP → proxy dedup key).
+    pub fn sticky_lease_key(client_ip: &str) -> String {
+        format!("sticky:lease:{client_ip}")
+    }
+
+    /// Read the sticky session lease bound to a client source IP.
+    ///
+    /// Redis errors fail open: `Ok(None)` is returned with a `warn!` log so a
+    /// Redis blip cannot block gateway route selection.
+    pub async fn get_sticky_lease(&self, client_ip: &str) -> anyhow::Result<Option<String>> {
+        let key = Self::sticky_lease_key(client_ip);
+        let mut conn = self.conn();
+        match conn.get(&key).await {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                tracing::warn!(
+                    client_ip = client_ip,
+                    error = %e,
+                    "sticky lease get failed; fail-open"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Set or refresh a sticky session lease (`SET key value EX ttl`).
+    ///
+    /// Idempotent: used both for the initial bind and for sliding renewal.
+    pub async fn set_sticky_lease(
+        &self,
+        client_ip: &str,
+        dedup_key: &str,
+        ttl_secs: u64,
+    ) -> anyhow::Result<()> {
+        let key = Self::sticky_lease_key(client_ip);
+        let mut conn = self.conn();
+        conn.set_ex::<_, _, ()>(key, dedup_key, ttl_secs).await?;
+        Ok(())
+    }
+
+    /// Delete a sticky session lease (used when a bound node fails).
+    pub async fn del_sticky_lease(&self, client_ip: &str) -> anyhow::Result<()> {
+        let key = Self::sticky_lease_key(client_ip);
+        let mut conn = self.conn();
+        let _: () = conn.del(key).await?;
+        Ok(())
+    }
+
     /// Add a proxy to the store (upsert by dedup key).
     ///
     /// Removes any existing entry for the same logical proxy (host:port:protocol)
@@ -848,6 +896,51 @@ impl ProxyStore {
         }
         let score_fn = |p: &Proxy| score(p, &self.weights);
         Ok(weighted_random_choice(&filtered, score_fn))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sticky session lease store
+// ---------------------------------------------------------------------------
+
+/// Sticky session lease storage abstraction.
+///
+/// Production uses [`ProxyStore`]; tests inject an in-memory stub so candidate
+/// ordering and lease writes can be asserted without a live Redis.
+#[async_trait::async_trait]
+pub trait StickyLeaseStore: Send + Sync {
+    /// Read the lease bound to a client source IP. Redis errors fail open.
+    async fn get_sticky_lease(&self, client_ip: &str) -> anyhow::Result<Option<String>>;
+
+    /// Set or refresh a lease with a TTL.
+    async fn set_sticky_lease(
+        &self,
+        client_ip: &str,
+        dedup_key: &str,
+        ttl_secs: u64,
+    ) -> anyhow::Result<()>;
+
+    /// Delete a lease.
+    async fn del_sticky_lease(&self, client_ip: &str) -> anyhow::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl StickyLeaseStore for ProxyStore {
+    async fn get_sticky_lease(&self, client_ip: &str) -> anyhow::Result<Option<String>> {
+        ProxyStore::get_sticky_lease(self, client_ip).await
+    }
+
+    async fn set_sticky_lease(
+        &self,
+        client_ip: &str,
+        dedup_key: &str,
+        ttl_secs: u64,
+    ) -> anyhow::Result<()> {
+        ProxyStore::set_sticky_lease(self, client_ip, dedup_key, ttl_secs).await
+    }
+
+    async fn del_sticky_lease(&self, client_ip: &str) -> anyhow::Result<()> {
+        ProxyStore::del_sticky_lease(self, client_ip).await
     }
 }
 
@@ -1433,5 +1526,80 @@ mod tests {
             score(&elite_5s, &w) > score(&elite_10s, &w),
             "5s elite should outscore 10s elite"
         );
+    }
+
+    // -- sticky session lease --
+
+    async fn test_redis_conn() -> Option<redis::aio::MultiplexedConnection> {
+        let Ok(client) = redis::Client::open("redis://127.0.0.1:6379/0") else {
+            return None;
+        };
+        client.get_multiplexed_async_connection().await.ok()
+    }
+
+    #[test]
+    fn sticky_lease_key_is_namespaced() {
+        assert_eq!(
+            ProxyStore::sticky_lease_key("203.0.113.7"),
+            "sticky:lease:203.0.113.7"
+        );
+        assert!(!ProxyStore::sticky_lease_key("203.0.113.7").starts_with("proxies:"));
+    }
+
+    #[tokio::test]
+    async fn sticky_lease_set_get_roundtrip() {
+        let Some(conn) = test_redis_conn().await else {
+            eprintln!("skipping sticky_lease_set_get_roundtrip: no local Redis");
+            return;
+        };
+        let store = ProxyStore::new(
+            conn,
+            default_weights(),
+            0.1,
+            CircuitBreakerConfig::default(),
+        );
+        let client_ip = format!("test-sticky-roundtrip-{}", std::process::id());
+        let _ = store.del_sticky_lease(&client_ip).await;
+
+        store
+            .set_sticky_lease(&client_ip, "http:1.2.3.4:8080", 300)
+            .await
+            .unwrap();
+
+        let value = store.get_sticky_lease(&client_ip).await.unwrap();
+        assert_eq!(value.as_deref(), Some("http:1.2.3.4:8080"));
+
+        // TTL must be set (not -1 / no-expire).
+        let mut conn = store.conn();
+        let key = ProxyStore::sticky_lease_key(&client_ip);
+        let ttl: i64 = conn.ttl(&key).await.unwrap();
+        assert!(ttl > 0, "expected a positive TTL, got {ttl}");
+
+        let _ = store.del_sticky_lease(&client_ip).await;
+    }
+
+    #[tokio::test]
+    async fn sticky_lease_delete() {
+        let Some(conn) = test_redis_conn().await else {
+            eprintln!("skipping sticky_lease_delete: no local Redis");
+            return;
+        };
+        let store = ProxyStore::new(
+            conn,
+            default_weights(),
+            0.1,
+            CircuitBreakerConfig::default(),
+        );
+        let client_ip = format!("test-sticky-delete-{}", std::process::id());
+        let _ = store.del_sticky_lease(&client_ip).await;
+
+        store
+            .set_sticky_lease(&client_ip, "socks5:9.9.9.9:1080", 60)
+            .await
+            .unwrap();
+        assert!(store.get_sticky_lease(&client_ip).await.unwrap().is_some());
+
+        store.del_sticky_lease(&client_ip).await.unwrap();
+        assert_eq!(store.get_sticky_lease(&client_ip).await.unwrap(), None);
     }
 }

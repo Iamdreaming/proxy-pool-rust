@@ -54,6 +54,33 @@ pub struct GatewaySettings {
     pub listen_host: String,
     #[serde(default = "default_gateway_port")]
     pub listen_port: u16,
+    /// Experimental sticky session: pin each client source IP to one free-pool
+    /// node for the lease TTL. Disabled by default (zero behavioral impact).
+    #[serde(default)]
+    pub sticky_session: StickySessionSettings,
+}
+
+/// Experimental sticky session configuration.
+///
+/// When enabled, the gateway keeps each client source IP bound to the same
+/// free-pool node for `ttl_secs`, refreshing the lease on every hit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StickySessionSettings {
+    /// Master switch. When `false` (default), gateway selection is unchanged.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Lease TTL in seconds. Sliding renewal refreshes on each sticky hit.
+    #[serde(default = "default_sticky_ttl")]
+    pub ttl_secs: u64,
+}
+
+impl Default for StickySessionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl_secs: default_sticky_ttl(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1016,6 +1043,12 @@ fn default_listen_host() -> String {
 fn default_gateway_port() -> u16 {
     9080
 }
+fn default_sticky_ttl() -> u64 {
+    // Matches the gateway failure-cooldown window
+    // (ProxyStore::GATEWAY_FAILURE_COOLDOWN_SECS) so stale bindings expire on a
+    // similar cadence.
+    300
+}
 fn default_api_port() -> u16 {
     8000
 }
@@ -1687,5 +1720,28 @@ monosans: { enabled: false }
         new.subscription.refresh_interval_sec = 9999;
         let changed = settings_changed_sections(&old, &new);
         assert_eq!(changed, vec!["subscription"]);
+    }
+
+    #[test]
+    fn sticky_session_settings_default_to_disabled_with_ttl() {
+        let gateway = GatewaySettings::default();
+        assert!(!gateway.sticky_session.enabled);
+        assert_eq!(gateway.sticky_session.ttl_secs, 300);
+
+        // Old YAML without sticky_session loads with defaults.
+        let gateway: GatewaySettings = serde_yaml::from_str("listen_port: 9080").unwrap();
+        assert!(!gateway.sticky_session.enabled);
+        assert_eq!(gateway.sticky_session.ttl_secs, 300);
+
+        // Explicit enable round-trips through serde.
+        let gateway: GatewaySettings =
+            serde_yaml::from_str("sticky_session:\n  enabled: true\n  ttl_secs: 600").unwrap();
+        assert!(gateway.sticky_session.enabled);
+        assert_eq!(gateway.sticky_session.ttl_secs, 600);
+
+        // StickySessionSettings standalone default.
+        let sticky = StickySessionSettings::default();
+        assert!(!sticky.enabled);
+        assert_eq!(sticky.ttl_secs, 300);
     }
 }
