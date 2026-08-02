@@ -181,6 +181,26 @@ Evicted proxies are simply not re-inserted after `remove_existing`.
   tests should use `redis_test` or mock connections).
 - `cargo test` must pass with zero failures before commit.
 
+### Common Mistake: Redis-gated tests sharing one key race under `--test-threads`
+
+**Symptom**: A Redis-gated test suite passes in isolation but fails
+intermittently under `cargo test` (tests run in parallel by default).
+
+**Cause**: Several `#[tokio::test]`s use the same Redis key (e.g. a hardcoded
+`sticky:lease:203.0.113.7`). Concurrent tests read/write/delete each other's
+lease, producing flaky assertions.
+
+**Fix**: Derive a unique key per test from the test's own label, and clean up
+afterward:
+
+```rust
+// route_debug.rs sticky_redis_store(label) — hash the label to get a distinct
+// client IP + candidate hosts per test; sticky_cleanup() deletes test keys.
+```
+
+**Prevention**: Any new Redis-gated test must namespace its keys by the test
+label and delete them on exit. Never share a literal key across tests.
+
 Current test coverage:
 
 | Module | Tests |

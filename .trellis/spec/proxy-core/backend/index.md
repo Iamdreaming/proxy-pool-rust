@@ -14,3 +14,4 @@ breaker, WARP integration, dedup, EWMA, and pacing.
 | [Xray Route Eligibility](./xray-route-eligibility.md) | `try_xray` / `route_test` fresh-success filter (D2), circuit-open exclusion, latency preference |
 | [Scenario Quality Tiers](./scenario-quality-tiers.md) | `QualityTier` exit-order tables, routes YAML dual-parse, premium hard boundary, `RouteDecision.tier` |
 | [Validation Dial Budgets](./validation-dial-budgets.md) | Home-NAT guard: revalidate/admission dial caps, safer defaults, `dedup_key` alive matching |
+| [Sticky Session](./sticky-session.md) | Source-IP → free-pool node binding: lease storage, selector contracts, fail-open matrix |

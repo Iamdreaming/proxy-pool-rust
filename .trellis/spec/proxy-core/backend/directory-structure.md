@@ -45,13 +45,13 @@ crates/proxy-core/
 |--------|---------------|------------------|
 | `models` | All domain data types | `Protocol`, `Anonymity`, `Proxy`, `WarpEndpoint`, `WarpInstance`, `EncryptedProxyState` |
 | `config` | YAML configuration with serde defaults | `Settings`, `PoolSettings`, `WarpSettings`, `GeoIpSettings`, `XraySettings`, `load_settings()` |
-| `store` | Redis-backed proxy storage | `ProxyStore`, `score()`, `weighted_random_choice()` |
+| `store` | Redis-backed proxy storage | `ProxyStore`, `score()`, `weighted_random_choice()`, `StickyLeaseStore` |
 | `scheduler` | Periodic fetch/validate pipeline | `Scheduler`, `SchedulerResult`, `SchedulerCommand`, `SchedulerHandle` |
 | `validator` | Concurrent proxy validation | `Validator` |
 | `circuit` | Circuit breaker state machine | `CircuitBreakerConfig`, `is_circuit_open()`, `trip()`, `reset()`, `should_trip()` |
 | `geoip` | GeoIP lookup with caching | `GeoIPLookup`, `GeoInfo` |
 | `router` | Domain-based routing + quality tiers | `Router`, `QualityTier`, `RouteMatch` |
-| `route_debug` | Gateway route plan / selection / diagnostics | `UpstreamSelector`, `RouteDecision`, `RouteExit`, `exits_for_tier` |
+| `route_debug` | Gateway route plan / selection / diagnostics / sticky sessions | `UpstreamSelector`, `RouteDecision`, `RouteExit`, `exits_for_tier`, `StickyContext`, `StickyPlan`, `StickyReason`, `select_sticky` |
 | `dedup` | Proxy list deduplication | `dedup()` |
 | `ewma` | Latency smoothing | `update_ewma()`, `DEFAULT_ALPHA` |
 | `pacing` | Connection rate limiting | `ConnectionPacer` |
