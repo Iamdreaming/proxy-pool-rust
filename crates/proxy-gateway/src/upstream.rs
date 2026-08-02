@@ -252,9 +252,7 @@ pub async fn connect_to_upstream(
             proxy,
             socks5_host,
             socks5_port,
-        } => {
-            connect_via_warp_chain(proxy, socks5_host, *socks5_port, target_addr).await
-        }
+        } => connect_via_warp_chain(proxy, socks5_host, *socks5_port, target_addr).await,
         Upstream::NoProxy => anyhow::bail!("no upstream available"),
     }
 }

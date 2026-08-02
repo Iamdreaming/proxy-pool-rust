@@ -508,18 +508,18 @@ impl OutboundSync {
 
         // Load once per cycle so successful revalidation can preserve
         // encrypted_config / source / counters instead of rewriting a bare probe.
-        let existing_by_port: HashMap<u16, Proxy> = match self.proxy_store.all(Protocol::Socks5).await
-        {
-            Ok(all) => all
-                .into_iter()
-                .filter(|p| p.host == "127.0.0.1")
-                .map(|p| (p.port, p))
-                .collect(),
-            Err(e) => {
-                tracing::warn!("outbound_sync: failed to load pool for active revalidate: {e}");
-                HashMap::new()
-            }
-        };
+        let existing_by_port: HashMap<u16, Proxy> =
+            match self.proxy_store.all(Protocol::Socks5).await {
+                Ok(all) => all
+                    .into_iter()
+                    .filter(|p| p.host == "127.0.0.1")
+                    .map(|p| (p.port, p))
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!("outbound_sync: failed to load pool for active revalidate: {e}");
+                    HashMap::new()
+                }
+            };
 
         for (tag, local_port) in active_snapshot.into_iter().take(budget) {
             // Node may have been removed concurrently (e.g. stale path); skip.
@@ -530,9 +530,10 @@ impl OutboundSync {
                 }
             }
 
-            let mut probe = existing_by_port.get(&local_port).cloned().unwrap_or_else(|| {
-                Proxy::new("127.0.0.1", local_port, Protocol::Socks5)
-            });
+            let mut probe = existing_by_port
+                .get(&local_port)
+                .cloned()
+                .unwrap_or_else(|| Proxy::new("127.0.0.1", local_port, Protocol::Socks5));
             probe.encrypted_state = Some(EncryptedProxyState::Active {
                 local_socks5_port: local_port,
             });
@@ -546,8 +547,11 @@ impl OutboundSync {
                     // Merge quality onto the known pool entry so store.add cannot
                     // wipe encrypted_config/source when the cycle-wide load failed
                     // or the probe was reconstructed as a bare 127.0.0.1 entry.
-                    let refreshed =
-                        merge_active_revalidation_quality(local_port, &validated, &existing_by_port);
+                    let refreshed = merge_active_revalidation_quality(
+                        local_port,
+                        &validated,
+                        &existing_by_port,
+                    );
                     if let Err(e) = self.proxy_store.add(&refreshed).await {
                         tracing::warn!(
                             "outbound_sync: failed to refresh pool quality for {tag} port={local_port}: {e}"
@@ -1056,7 +1060,10 @@ mod tests {
 
         let merged = merge_active_revalidation_quality(20002, &validated, &HashMap::new());
         assert_eq!(merged.success_count, 1);
-        assert_eq!(merged.encrypted_config, Some(serde_json::json!({"id": "abc"})));
+        assert_eq!(
+            merged.encrypted_config,
+            Some(serde_json::json!({"id": "abc"}))
+        );
         assert_eq!(merged.source.as_deref(), Some("xray:vmess:node"));
     }
 
@@ -1109,8 +1116,7 @@ mod tests {
         );
 
         // Very short timeout against an unroutable blackhole address.
-        let timed_out =
-            tcp_precheck_remote("203.0.113.1", 9, Duration::from_millis(50)).await;
+        let timed_out = tcp_precheck_remote("203.0.113.1", 9, Duration::from_millis(50)).await;
         assert!(
             matches!(
                 timed_out,
