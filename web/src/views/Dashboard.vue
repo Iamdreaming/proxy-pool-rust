@@ -74,6 +74,85 @@
       </n-gi>
     </n-grid>
 
+    <n-card title="质量摘要">
+      <n-alert v-if="!quality" type="warning" :bordered="false">
+        后端未返回 quality 字段
+      </n-alert>
+      <n-space v-else vertical :size="16">
+        <n-grid :cols="4" :x-gap="16" :y-gap="12" responsive="screen">
+          <n-gi>
+            <n-statistic label="近期成功率" :value="qualitySuccessRate" />
+          </n-gi>
+          <n-gi>
+            <n-statistic label="近期失败" :value="quality.recent_failures" />
+          </n-gi>
+          <n-gi>
+            <n-statistic label="过期代理" :value="quality.stale_proxies">
+              <template #suffix>
+                <span class="stat-suffix">{{ formatDuration(quality.stale_after_secs) }}</span>
+              </template>
+            </n-statistic>
+          </n-gi>
+          <n-gi>
+            <n-statistic label="保留风险" :value="qualityRiskTotal">
+              <template #suffix>
+                <span class="stat-suffix">个</span>
+              </template>
+            </n-statistic>
+          </n-gi>
+        </n-grid>
+
+        <n-grid :cols="2" :x-gap="20" :y-gap="16" responsive="screen">
+          <n-gi>
+            <n-space vertical :size="8">
+              <div v-for="item in qualityBucketRows" :key="item.key" class="distribution-row">
+                <span class="distribution-label">{{ item.label }}</span>
+                <n-progress
+                  type="line"
+                  :percentage="item.pct"
+                  :color="item.color"
+                  :height="14"
+                  class="distribution-bar"
+                />
+                <span class="distribution-value">{{ item.value }}</span>
+              </div>
+            </n-space>
+          </n-gi>
+          <n-gi>
+            <n-space vertical :size="10">
+              <div class="quality-row">
+                <span class="quality-label">低分</span>
+                <n-tag :type="quality.retention.below_min_score > 0 ? 'warning' : 'success'" size="small">
+                  {{ quality.retention.below_min_score }}
+                </n-tag>
+                <span class="quality-label">失败淘汰</span>
+                <n-tag :type="quality.retention.hard_failure_evict > 0 ? 'error' : 'success'" size="small">
+                  {{ quality.retention.hard_failure_evict }}
+                </n-tag>
+              </div>
+              <div class="quality-row">
+                <span class="quality-label">样本</span>
+                <n-tag size="small" type="info">{{ quality.recent_samples }}</n-tag>
+                <span class="quality-label">扫描</span>
+                <n-tag size="small">{{ quality.total }}</n-tag>
+              </div>
+              <div v-if="quality.top_failure_reasons.length > 0" class="failure-reasons">
+                <n-tag
+                  v-for="reason in quality.top_failure_reasons"
+                  :key="reason.reason"
+                  size="small"
+                  :type="failureReasonType(reason.reason)"
+                >
+                  {{ failureReasonLabel(reason.reason) }} {{ reason.count }}
+                </n-tag>
+              </div>
+              <n-empty v-else size="small" description="暂无近期失败" />
+            </n-space>
+          </n-gi>
+        </n-grid>
+      </n-space>
+    </n-card>
+
     <n-grid :cols="2" :x-gap="16" :y-gap="16" responsive="screen">
       <n-gi>
         <n-card title="快捷操作">
@@ -119,7 +198,7 @@ import { ref, computed, onMounted, h } from 'vue'
 import { NTag, useMessage } from 'naive-ui'
 import { fetchReadiness, fetchStatus, refreshPool } from '@/api'
 import { usePoolStore } from '@/stores/pool'
-import type { DependencyState, DependencyStatus, Proxy, StatusResponse } from '@/types'
+import type { DependencyState, DependencyStatus, Proxy, StatusQuality, StatusResponse } from '@/types'
 
 const pool = usePoolStore()
 const message = useMessage()
@@ -130,6 +209,34 @@ const readiness = ref<DependencyStatus | null>(null)
 const overviewError = ref('')
 
 const recentProxies = computed(() => pool.proxies.slice(0, 20))
+const quality = computed(() => status.value?.quality ?? null)
+const qualityRiskTotal = computed(() => {
+  const q = quality.value
+  if (!q) return 0
+  return q.retention.below_min_score + q.retention.hard_failure_evict
+})
+
+const qualitySuccessRate = computed(() => {
+  const rate = quality.value?.recent_success_rate
+  return rate === null || rate === undefined ? '无样本' : `${Math.round(rate * 100)}%`
+})
+
+const qualityBucketRows = computed(() => {
+  const buckets = quality.value?.score_buckets
+  const total = quality.value?.total || 0
+  const divisor = total > 0 ? total : 1
+  const rows = [
+    { key: 'untested', label: '未测', value: buckets?.untested ?? 0, color: '#8f8f9d' },
+    { key: 'poor', label: '较低', value: buckets?.poor ?? 0, color: '#e88080' },
+    { key: 'fair', label: '一般', value: buckets?.fair ?? 0, color: '#f2c97d' },
+    { key: 'good', label: '良好', value: buckets?.good ?? 0, color: '#70c0e0' },
+    { key: 'excellent', label: '优秀', value: buckets?.excellent ?? 0, color: '#63e2b7' },
+  ]
+  return rows.map(item => ({
+    ...item,
+    pct: Math.round((item.value / divisor) * 100),
+  }))
+})
 
 const protocolData = computed(() => {
   const counts = status.value?.pool ?? pool.status
@@ -204,6 +311,39 @@ function formatUptime(seconds?: number): string {
   if (days > 0) return `${days}d ${hours}h ${minutes}m`
   if (hours > 0) return `${hours}h ${minutes}m`
   return `${minutes}m`
+}
+
+function formatDuration(seconds?: number): string {
+  if (!seconds) return '-'
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  if (hours > 0 && minutes > 0) return `${hours}h${minutes}m`
+  if (hours > 0) return `${hours}h`
+  if (minutes > 0) return `${minutes}m`
+  return `${seconds}s`
+}
+
+function failureReasonLabel(reason: string): string {
+  const labels: Record<string, string> = {
+    unknown: '未知',
+    validation_failed: '验证失败',
+    timeout: '超时',
+    bad_status: '状态码',
+    body_read_failed: '读取失败',
+    invalid_proxy_url: 'URL',
+    client_build_failed: '客户端',
+    request_failed: '请求失败',
+    circuit_open: '熔断',
+    other: '其他',
+  }
+  return labels[reason] ?? reason
+}
+
+function failureReasonType(reason: string): 'success' | 'warning' | 'error' | 'info' | 'default' {
+  if (reason === 'timeout' || reason === 'bad_status') return 'warning'
+  if (reason === 'validation_failed' || reason === 'request_failed') return 'error'
+  if (reason === 'unknown' || reason === 'other') return 'default'
+  return 'info'
 }
 
 async function loadOverview() {

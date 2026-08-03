@@ -188,6 +188,18 @@ const columns = [
     },
   },
   {
+    title: '近期趋势',
+    key: 'trend',
+    width: 130,
+    render: (row: Proxy) => {
+      const trend = scoredByKey.value.get(proxyKey(row))?.score.trend
+      if (!trend) return '-'
+      const rate = trend.recent_success_rate
+      const rateText = rate === null || rate === undefined ? '无样本' : `${Math.round(rate * 100)}%`
+      return `${rateText} · ${trend.recent_samples}次 · 失败${trend.recent_failures}`
+    },
+  },
+  {
     title: '来源', key: 'source', width: 100,
     render: (row: Proxy) => row.source || '-',
   },

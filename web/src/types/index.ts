@@ -49,6 +49,36 @@ export interface PoolStatus {
   total: number
 }
 
+export interface QualityScoreBuckets {
+  untested: number
+  poor: number
+  fair: number
+  good: number
+  excellent: number
+}
+
+export interface QualityRetentionStatus {
+  below_min_score: number
+  hard_failure_evict: number
+}
+
+export interface FailureReasonCount {
+  reason: string
+  count: number
+}
+
+export interface StatusQuality {
+  total: number
+  score_buckets: QualityScoreBuckets
+  recent_samples: number
+  recent_success_rate: number | null
+  recent_failures: number
+  stale_proxies: number
+  stale_after_secs: number
+  retention: QualityRetentionStatus
+  top_failure_reasons: FailureReasonCount[]
+}
+
 export interface DependencyStatus {
   status: DependencyState
   message?: string
@@ -77,6 +107,7 @@ export interface StatusResponse {
   git_hash: string
   uptime_sec: number
   pool: PoolStatus
+  quality?: StatusQuality
   redis: DependencyStatus
   warp: WarpStatus
   xray: XrayStatus
@@ -108,12 +139,21 @@ export interface AnonymityScoreComponent extends ScoreComponent {
   anonymity: Anonymity | null
 }
 
+export interface QualityTrend {
+  recent_samples: number
+  recent_success_rate: number | null
+  recent_latency_p50: number | null
+  recent_failures: number
+  last_checked_at_unix_secs: number | null
+}
+
 export interface ScoreExplanation {
   score: number
   min_score: number
   latency: LatencyScoreComponent
   success: SuccessScoreComponent
   anonymity: AnonymityScoreComponent
+  trend?: QualityTrend
   retention: RetentionDecision
 }
 
