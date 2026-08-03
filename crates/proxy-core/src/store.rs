@@ -725,6 +725,24 @@ impl ProxyStore {
         Ok(result)
     }
 
+    /// Get all proxies for a protocol, sorted by stored score (lowest first).
+    ///
+    /// Used by cleanup so low-score members are the scan candidates, not the
+    /// highest-scored ones.
+    pub async fn all_ascending(&self, protocol: Protocol) -> anyhow::Result<Vec<Proxy>> {
+        let key = redis_key(&protocol);
+        let mut conn = self.conn();
+        let members: Vec<String> = conn.zrange(&key, 0, -1).await?;
+        let mut result = Vec::with_capacity(members.len());
+        for m in members {
+            match serde_json::from_str::<Proxy>(&m) {
+                Ok(p) => result.push(p),
+                Err(e) => tracing::warn!("failed to parse proxy from redis: {e}"),
+            }
+        }
+        Ok(result)
+    }
+
     /// Count proxies for a protocol.
     pub async fn count(&self, protocol: Protocol) -> anyhow::Result<usize> {
         let key = redis_key(&protocol);
@@ -764,8 +782,12 @@ impl ProxyStore {
         apply: bool,
     ) -> anyhow::Result<CleanupLowScoreResult> {
         let threshold = min_score.unwrap_or(self.min_score);
-        let scanned_proxies: Vec<Proxy> =
-            self.all(protocol).await?.into_iter().take(limit).collect();
+        let scanned_proxies: Vec<Proxy> = self
+            .all_ascending(protocol)
+            .await?
+            .into_iter()
+            .take(limit)
+            .collect();
         let scanned = scanned_proxies.len();
         let candidates: Vec<ScoredProxy> = scanned_proxies
             .into_iter()
@@ -1601,5 +1623,88 @@ mod tests {
 
         store.del_sticky_lease(&client_ip).await.unwrap();
         assert_eq!(store.get_sticky_lease(&client_ip).await.unwrap(), None);
+    }
+
+    // -- cleanup scan direction (C2) --
+
+    /// Open a connection to a dedicated test Redis db so `proxies:http` writes
+    /// stay isolated from any app data in db 0. Skips if Redis is unavailable.
+    async fn test_redis_conn_db(db: u8) -> Option<redis::aio::MultiplexedConnection> {
+        let url = format!("redis://127.0.0.1:6379/{db}");
+        let Ok(client) = redis::Client::open(url) else {
+            return None;
+        };
+        client.get_multiplexed_async_connection().await.ok()
+    }
+
+    #[tokio::test]
+    async fn cleanup_low_score_picks_lowest_when_pool_exceeds_limit() {
+        // Isolate on a non-app Redis db so we can FLUSHDB freely and assert
+        // absolute counts without colliding with the sticky-lease tests (db 0).
+        let Some(mut conn) = test_redis_conn_db(9).await else {
+            eprintln!("skipping cleanup_low_score_picks_lowest: no local Redis");
+            return;
+        };
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+        let store = ProxyStore::new(
+            conn.clone(),
+            default_weights(),
+            0.3,
+            CircuitBreakerConfig::default(),
+        );
+
+        // 100 low-score proxies (BelowMinScore) on 172.30.* + 50 high-score
+        // (Keep) on 172.31.*, all Http on port 8080. Distinct hosts => distinct
+        // ZSET members via add()'s host:port:protocol upsert.
+        let now = chrono::Utc::now();
+        for i in 1..=100u16 {
+            let mut p = make_proxy(&format!("172.30.0.{i}"), 8080);
+            p.success_count = 0;
+            p.fail_count = 100;
+            p.latency_ms = Some(99_999.0);
+            p.anonymity = None;
+            p.last_check = Some(now);
+            store.add(&p).await.unwrap();
+        }
+        for i in 1..=50u16 {
+            let mut p = make_proxy(&format!("172.31.0.{i}"), 8080);
+            p.success_count = 1000;
+            p.fail_count = 0;
+            p.latency_ms = Some(5.0);
+            p.anonymity = Some(Anonymity::Elite);
+            p.last_check = Some(now);
+            store.add(&p).await.unwrap();
+        }
+
+        // limit=100 forces a scan. Ascending read (the fix) takes the 100 lowest
+        // (all 172.30.*); a descending read (the bug) takes the 50 highest
+        // 172.31.* Keep proxies + only 50 of the 172.30.* low ones, then drops
+        // the Keep ones in the retention filter, yielding ~50 candidates.
+        let result = store
+            .cleanup_low_score(Protocol::Http, 100, Some(0.3), false)
+            .await
+            .unwrap();
+
+        assert_eq!(result.scanned, 100, "must scan exactly `limit` proxies");
+        let leaked_high = result
+            .candidates
+            .iter()
+            .filter(|c| c.proxy.host.starts_with("172.31."))
+            .count();
+        assert_eq!(
+            leaked_high, 0,
+            "high-score Keep proxies must not be cleanup candidates"
+        );
+        // Fix: ~100 low-score candidates. Bug: ~50. `> 50` separates them and
+        // tolerates a few low proxies landing at an unexpected score boundary.
+        assert!(
+            result.eligible > 50,
+            "fix should mark all 100 low-score proxies eligible, got {}",
+            result.eligible
+        );
+
+        // Clean up the isolated db.
+        let mut conn = store.conn();
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
     }
 }

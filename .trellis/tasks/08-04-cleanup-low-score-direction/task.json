@@ -3,7 +3,7 @@
   "name": "cleanup-low-score-direction",
   "title": "Cleanup low score scan direction fix",
   "description": "",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": "proxy-core",
