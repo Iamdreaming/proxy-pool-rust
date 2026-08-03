@@ -85,3 +85,7 @@ base64 = "0.22"
 tonic = "0.12"
 prost = "0.13"
 tonic-build = "0.12"
+
+# WARP auto-registration (proxy-core)
+x25519-dalek = "2"
+bollard = "0.17"

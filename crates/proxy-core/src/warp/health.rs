@@ -2,6 +2,7 @@
 
 use crate::config::WarpSettings;
 use crate::models::WarpInstance;
+use crate::warp::orchestrator::WarpOrchestrator;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -9,13 +10,19 @@ use tokio::sync::RwLock;
 pub struct WarpHealthChecker {
     instances: Arc<RwLock<Vec<WarpInstance>>>,
     settings: WarpSettings,
+    orchestrator: Option<Arc<WarpOrchestrator>>,
 }
 
 impl WarpHealthChecker {
-    pub fn new(instances: Arc<RwLock<Vec<WarpInstance>>>, settings: WarpSettings) -> Self {
+    pub fn new(
+        instances: Arc<RwLock<Vec<WarpInstance>>>,
+        settings: WarpSettings,
+        orchestrator: Option<Arc<WarpOrchestrator>>,
+    ) -> Self {
         Self {
             instances,
             settings,
+            orchestrator,
         }
     }
 
@@ -43,6 +50,20 @@ impl WarpHealthChecker {
                     i.fail_streak += 1;
                     if i.fail_streak >= self.settings.health_check_fail_threshold {
                         i.healthy = false;
+                    }
+                    // 自动注册模式:连续失败达 re-register 阈值 → 触发重新注册(非阻塞,带 in-flight 去抖)
+                    if self.settings.auto_register.enabled
+                        && i.fail_streak >= self.settings.auto_register.reregister_after_fail_streak
+                        && let Some(orch) = &self.orchestrator
+                    {
+                        tracing::warn!(
+                            warp_instance_id = id,
+                            fail_streak = i.fail_streak,
+                            "triggering WARP re-register"
+                        );
+                        orch.spawn_re_register(id);
+                        // 重置 fail_streak,避免下一 tick 再次触发(re_register 完成后 upsert 会再设 healthy)
+                        i.fail_streak = 0;
                     }
                 }
             }

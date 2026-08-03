@@ -323,10 +323,54 @@ pub struct WarpOptimizerConfig {
     pub health_timeout_sec: u64,
 }
 
+/// WARP auto-registration and sing-box orchestration settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarpAutoRegisterConfig {
+    /// Master switch. When false (default), proxy-pool falls back to the static
+    /// `warp.instances` SOCKS5 upstream list (current behavior, zero regression).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Desired number of WARP instances (each = one independent device registration).
+    #[serde(default = "default_warp_ar_instances")]
+    pub instances: u32,
+    /// sing-box image to run in managed containers.
+    #[serde(default = "default_warp_ar_image")]
+    pub image: String,
+    /// WireGuard server hostname.
+    #[serde(default = "default_warp_ar_server")]
+    pub server: String,
+    /// WireGuard server port.
+    #[serde(default = "default_warp_ar_server_port")]
+    pub server_port: u16,
+    /// WireGuard MTU.
+    #[serde(default = "default_warp_ar_mtu")]
+    pub mtu: u16,
+    /// Start of the SOCKS5 listen port range (incremented per instance).
+    #[serde(default = "default_warp_ar_socks5_port_start")]
+    pub socks5_port_start: u16,
+    /// Directory to write generated sing-box configs.
+    #[serde(default = "default_warp_ar_config_dir")]
+    pub config_dir: String,
+    /// Directory to persist WARP account files.
+    #[serde(default = "default_warp_ar_accounts_dir")]
+    pub accounts_dir: String,
+    /// Docker network name; empty = use the proxy-pool container's default network.
+    #[serde(default)]
+    pub network: String,
+    /// Reconcile interval in seconds.
+    #[serde(default = "default_warp_ar_reconcile_interval")]
+    pub reconcile_interval_sec: u64,
+    /// Consecutive health failures before re-registering the instance.
+    #[serde(default = "default_warp_ar_reregister_streak")]
+    pub reregister_after_fail_streak: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarpSettings {
     #[serde(default)]
     pub instances: Vec<WarpInstanceConfig>,
+    #[serde(default)]
+    pub auto_register: WarpAutoRegisterConfig,
     #[serde(default = "default_warp_health_interval")]
     pub health_check_interval_sec: u64,
     #[serde(default = "default_warp_health_timeout")]
@@ -874,6 +918,55 @@ pub fn validate_settings(settings: &Settings) -> Result<(), SettingsEditError> {
         ));
     }
 
+    // WARP auto-register validation (structural, regardless of enabled — so a
+    // later enable-on-edit is caught early).
+    if settings.warp.auto_register.server_port == 0 {
+        return Err(SettingsEditError::Validation(
+            "warp.auto_register.server_port must be greater than 0".into(),
+        ));
+    }
+    if settings.warp.auto_register.mtu == 0 {
+        return Err(SettingsEditError::Validation(
+            "warp.auto_register.mtu must be greater than 0".into(),
+        ));
+    }
+    if settings.warp.auto_register.instances == 0 {
+        return Err(SettingsEditError::Validation(
+            "warp.auto_register.instances must be greater than 0".into(),
+        ));
+    }
+    if settings.warp.auto_register.socks5_port_start == 0 {
+        return Err(SettingsEditError::Validation(
+            "warp.auto_register.socks5_port_start must be greater than 0".into(),
+        ));
+    }
+    validate_non_empty(
+        "warp.auto_register.server",
+        &settings.warp.auto_register.server,
+    )?;
+    validate_non_empty(
+        "warp.auto_register.image",
+        &settings.warp.auto_register.image,
+    )?;
+    validate_non_empty(
+        "warp.auto_register.config_dir",
+        &settings.warp.auto_register.config_dir,
+    )?;
+    validate_non_empty(
+        "warp.auto_register.accounts_dir",
+        &settings.warp.auto_register.accounts_dir,
+    )?;
+    if settings.warp.auto_register.reconcile_interval_sec == 0 {
+        return Err(SettingsEditError::Validation(
+            "warp.auto_register.reconcile_interval_sec must be greater than 0".into(),
+        ));
+    }
+    if settings.warp.auto_register.reregister_after_fail_streak == 0 {
+        return Err(SettingsEditError::Validation(
+            "warp.auto_register.reregister_after_fail_streak must be greater than 0".into(),
+        ));
+    }
+
     if settings.pool.validate_concurrency == 0 {
         return Err(SettingsEditError::Validation(
             "pool.validate_concurrency must be greater than 0".into(),
@@ -1198,6 +1291,36 @@ fn default_xray_validation_attempt_limit() -> usize {
 fn default_xray_validation_failure_cooldown() -> u64 {
     600
 }
+fn default_warp_ar_instances() -> u32 {
+    1
+}
+fn default_warp_ar_image() -> String {
+    "sagernet/sing-box:1.13.15".into()
+}
+fn default_warp_ar_server() -> String {
+    "engage.cloudflareclient.com".into()
+}
+fn default_warp_ar_server_port() -> u16 {
+    2408
+}
+fn default_warp_ar_mtu() -> u16 {
+    1408
+}
+fn default_warp_ar_socks5_port_start() -> u16 {
+    9091
+}
+fn default_warp_ar_config_dir() -> String {
+    "deploy/warp/configs".into()
+}
+fn default_warp_ar_accounts_dir() -> String {
+    "deploy/warp/accounts".into()
+}
+fn default_warp_ar_reconcile_interval() -> u64 {
+    60
+}
+fn default_warp_ar_reregister_streak() -> u32 {
+    3
+}
 
 // Default impls for sub-configs that need explicit Default
 impl Default for GatewaySettings {
@@ -1246,6 +1369,24 @@ impl Default for PoolSettings {
 impl Default for WarpOptimizerConfig {
     fn default() -> Self {
         serde_yaml::from_str("{}").unwrap()
+    }
+}
+impl Default for WarpAutoRegisterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            instances: default_warp_ar_instances(),
+            image: default_warp_ar_image(),
+            server: default_warp_ar_server(),
+            server_port: default_warp_ar_server_port(),
+            mtu: default_warp_ar_mtu(),
+            socks5_port_start: default_warp_ar_socks5_port_start(),
+            config_dir: default_warp_ar_config_dir(),
+            accounts_dir: default_warp_ar_accounts_dir(),
+            network: String::new(),
+            reconcile_interval_sec: default_warp_ar_reconcile_interval(),
+            reregister_after_fail_streak: default_warp_ar_reregister_streak(),
+        }
     }
 }
 impl Default for WarpSettings {
@@ -1743,5 +1884,52 @@ monosans: { enabled: false }
         let sticky = StickySessionSettings::default();
         assert!(!sticky.enabled);
         assert_eq!(sticky.ttl_secs, 300);
+    }
+
+    #[test]
+    fn auto_register_defaults_disabled() {
+        let config = WarpAutoRegisterConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.instances, 1);
+        assert_eq!(config.server, "engage.cloudflareclient.com");
+        assert_eq!(config.server_port, 2408);
+        assert_eq!(config.mtu, 1408);
+        assert_eq!(config.socks5_port_start, 9091);
+        assert_eq!(config.network, "");
+    }
+
+    #[test]
+    fn auto_register_partial_yaml() {
+        let config: WarpAutoRegisterConfig = serde_yaml::from_str(
+            r#"
+instances: 3
+network: "custom-net"
+"#,
+        )
+        .expect("partial auto_register yaml must deserialize");
+
+        assert_eq!(config.instances, 3);
+        assert_eq!(config.network, "custom-net");
+        assert_eq!(config.server, "engage.cloudflareclient.com");
+        assert_eq!(config.server_port, 2408);
+        assert_eq!(config.mtu, 1408);
+    }
+
+    #[test]
+    fn validate_settings_rejects_invalid_auto_register() {
+        let mut settings = Settings::default();
+        settings.warp.auto_register.instances = 0;
+        let error = validate_settings(&settings).unwrap_err();
+        assert!(error.to_string().contains("warp.auto_register.instances"));
+
+        let mut settings = Settings::default();
+        settings.warp.auto_register.server_port = 0;
+        let error = validate_settings(&settings).unwrap_err();
+        assert!(error.to_string().contains("warp.auto_register.server_port"));
+
+        let mut settings = Settings::default();
+        settings.warp.auto_register.server = String::new();
+        let error = validate_settings(&settings).unwrap_err();
+        assert!(error.to_string().contains("warp.auto_register.server"));
     }
 }

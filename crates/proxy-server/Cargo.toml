@@ -16,5 +16,6 @@ anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 redis = { workspace = true }
+reqwest = { workspace = true }
 axum = { workspace = true }
 tokio-util = { workspace = true }

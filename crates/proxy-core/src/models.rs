@@ -394,6 +394,9 @@ pub struct WarpInstance {
     pub healthy: bool,
     pub fail_streak: u32,
     pub last_optimized: Option<DateTime<Utc>>,
+    /// When the WARP account backing this instance was registered (auto-register only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_at: Option<DateTime<Utc>>,
 }
 
 impl WarpInstance {
@@ -406,6 +409,7 @@ impl WarpInstance {
             healthy: true,
             fail_streak: 0,
             last_optimized: None,
+            registered_at: None,
         }
     }
 }

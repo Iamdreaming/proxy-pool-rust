@@ -89,6 +89,22 @@ warp:
     - { id: 1, host: "127.0.0.1", port: 1081 }
     - { id: 2, host: "127.0.0.1", port: 1082 }
     - { id: 3, host: "127.0.0.1", port: 1083 }
+  # WARP auto-registration (optional). When enabled, proxy-pool registers WARP
+  # devices, generates sing-box configs, and orchestrates sing-box containers via
+  # the Docker API — replacing the static `instances` list above.
+  # auto_register:
+  #   enabled: true               # default false; falls back to `instances` when off
+  #   instances: 1               # desired WARP instances; architecture supports N
+  #   image: "sagernet/sing-box:1.13.15"
+  #   server: "engage.cloudflareclient.com"
+  #   server_port: 2408
+  #   mtu: 1408
+  #   socks5_port_start: 9091   # incremented per instance
+  #   config_dir: "deploy/warp/configs"
+  #   accounts_dir: "deploy/warp/accounts"
+  #   network: ""               # empty = default docker network
+  #   reconcile_interval_sec: 60
+  #   reregister_after_fail_streak: 3
   health_check_interval_sec: 30
   health_check_timeout_sec: 10
   health_check_url: "https://www.cloudflare.com/cdn-cgi/trace"

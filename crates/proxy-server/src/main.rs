@@ -27,6 +27,7 @@ use proxy_core::store::ProxyStore;
 use proxy_core::validator::Validator;
 use proxy_core::warp::balancer::WarpBalancer;
 use proxy_core::warp::health::WarpHealthChecker;
+use proxy_core::warp::orchestrator::WarpOrchestrator;
 use proxy_core::xray_status::XrayStatusRegistry;
 use proxy_gateway::ProxyGateway;
 use proxy_gateway::UpstreamSelector;
@@ -79,18 +80,56 @@ async fn main() -> anyhow::Result<()> {
         circuit_config,
     ));
 
-    // Build WARP instances
-    let warp_instances: Vec<WarpInstance> = settings
-        .warp
-        .instances
-        .iter()
-        .map(|c| WarpInstance::new(c.id, c.host.clone(), c.port))
-        .collect();
-    let warp_instances_arc = Arc::new(RwLock::new(warp_instances));
+    // Build WARP instances.
+    // auto_register mode: the orchestrator populates the shared list dynamically
+    // (starts empty; populated on the first reconcile pass). Static mode: load
+    // the configured SOCKS5 upstreams directly (existing behavior).
+    let warp_instances_arc: Arc<RwLock<Vec<WarpInstance>>> = if settings.warp.auto_register.enabled
+    {
+        Arc::new(RwLock::new(Vec::new()))
+    } else {
+        let warp_instances: Vec<WarpInstance> = settings
+            .warp
+            .instances
+            .iter()
+            .map(|c| WarpInstance::new(c.id, c.host.clone(), c.port))
+            .collect();
+        Arc::new(RwLock::new(warp_instances))
+    };
     let balancer = Arc::new(WarpBalancer::new(warp_instances_arc.clone()));
+
+    // auto_register mode: construct the orchestrator and spawn its reconcile loop.
+    // There is no global graceful-shutdown signal in main.rs (the process exits when
+    // the critical-service select below fires), so the orchestrator gets its own watch
+    // channel. The sender is held for the process lifetime: if it were dropped, the
+    // receiver's `changed()` would error and abort the reconcile loop immediately.
+    let mut _warp_shutdown_guard: Option<tokio::sync::watch::Sender<bool>> = None;
+    let orchestrator: Option<Arc<WarpOrchestrator>> = if settings.warp.auto_register.enabled {
+        let warp_http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let orch = Arc::new(
+            WarpOrchestrator::new(
+                settings.warp.auto_register.clone(),
+                warp_http,
+                warp_instances_arc.clone(),
+            )
+            .await,
+        );
+        let (warp_shutdown_tx, warp_shutdown_rx) = tokio::sync::watch::channel(false);
+        _warp_shutdown_guard = Some(warp_shutdown_tx);
+        let orch_for_run = orch.clone();
+        tokio::spawn(async move { orch_for_run.run(warp_shutdown_rx).await });
+        Some(orch)
+    } else {
+        None
+    };
+
     let health_checker = Arc::new(WarpHealthChecker::new(
         warp_instances_arc.clone(),
         settings.warp.clone(),
+        orchestrator.clone(),
     ));
 
     // Build GeoIP lookup (used by scheduler, upstream selector, and MCP server)

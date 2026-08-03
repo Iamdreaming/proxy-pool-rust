@@ -1,0 +1,11 @@
+{"file": ".trellis/spec/proxy-core/backend/directory-structure.md", "reason": "WARP 模块就地扩展点:新 register.rs/account.rs/config_gen.rs/orchestrator.rs 在 proxy-core/src/warp/ 的分层与放置规则"}
+{"file": ".trellis/spec/proxy-core/backend/error-handling.md", "reason": "WarpRegisterError/WarpOrchestratorError 用 thiserror 库层定义;docker API/注册/校验失败的传播与禁止模式"}
+{"file": ".trellis/spec/proxy-core/backend/config-edit-api.md", "reason": "warp.auto_register 新 settings 段 的校验/redact/向后兼容契约(enabled=false 回退静态 instances)"}
+{"file": ".trellis/spec/proxy-core/backend/quality-guidelines.md", "reason": "clippy -D warnings、测试覆盖 happy+error path、账号文件原子写(复用 config.rs temp+replace)"}
+{"file": ".trellis/spec/proxy-core/backend/logging-guidelines.md", "reason": "tracing 用法;WarpAccount.private_key 等敏感字段不得记入日志"}
+{"file": ".trellis/spec/proxy-xray/backend/directory-structure.md", "reason": "orchestrator 直接参照 proxy-xray 的 config_gen.rs/process.rs/outbound_sync.rs 分层范式(生成配置+子生命周期+reconcile 循环)"}
+{"file": ".trellis/spec/proxy-xray/backend/quality-guidelines.md", "reason": "子进程/reconcile 编排惯例:watch channel 广播状态、指数退避、共享 Arc 更新"}
+{"file": ".trellis/spec/proxy-server/backend/directory-structure.md", "reason": "main.rs 启动序列中 spawn WarpOrchestrator 与 xray supervisor 并列的接线位置"}
+{"file": ".trellis/spec/proxy-server/backend/quality-guidelines.md", "reason": "Arc<RwLock<Vec<WarpInstance>>> 与 WarpBalancer 共享同一实例集合的接线约定;docker socket 缺失时 graceful degrade"}
+{"file": ".trellis/spec/proxy-mcp/backend/directory-structure.md", "reason": "warp_status 工具扩展 account/容器状态字段的接线方式(只读,不破坏现有 schema)"}
+{"file": ".trellis/spec/integration/testing/index.md", "reason": "改 docker-compose.yml 触发 config-runbook-drift;迁移前读 index 的 pre-dev checklist 与 config-runbook-drift 契约"}

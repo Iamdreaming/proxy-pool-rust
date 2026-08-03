@@ -1035,7 +1035,7 @@ mod tests {
         let mut proxies = Vec::with_capacity(180);
         for protocol in [Protocol::Http, Protocol::Https, Protocol::Socks5] {
             for i in 0..60 {
-                let mut proxy = Proxy::new(&format!("h{i}"), 8080, protocol);
+                let mut proxy = Proxy::new(format!("h{i}"), 8080, protocol);
                 proxy.last_check = None;
                 proxies.push(proxy);
             }

@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/proxy-core/backend/quality-guidelines.md", "reason": "验收 clippy -D warnings / cargo test 零失败 / 账号文件原子写与禁止模式合规"}
+{"file": ".trellis/spec/proxy-core/backend/config-edit-api.md", "reason": "校验 warp.auto_register settings 的 validate/redact/向后兼容性(enabled=false 零回归,AC1)"}
+{"file": ".trellis/spec/proxy-core/backend/error-handling.md", "reason": "核对注册/编排错误用 thiserror、无 silent fail、空字段→Err 不产空 config(AC3 回归点)"}
+{"file": ".trellis/spec/proxy-core/backend/logging-guidelines.md", "reason": "核对 private_key 等敏感信息不泄露入日志/log 输出"}
+{"file": ".trellis/spec/proxy-server/backend/quality-guidelines.md", "reason": "核对 Arc 共享实例接线与 docker socket 缺失 graceful degrade(AC6/启动不崩)"}
+{"file": ".trellis/spec/integration/testing/config-runbook-drift-check.md", "reason": "改 docker-compose.yml 移除 warp-1 后须保持 config-runbook-drift 测试(test_l0_config_runbook_drift.py)通过"}
+{"file": ".trellis/spec/proxy-mcp/backend/quality-guidelines.md", "reason": "warp_status schema 扩展不得破坏现有 MCP 工具契约"}
