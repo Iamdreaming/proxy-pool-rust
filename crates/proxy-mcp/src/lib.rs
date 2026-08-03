@@ -408,6 +408,10 @@ pub struct ProxyPoolMcp {
     /// Client for the main service REST API (in-proc-only tools proxy here).
     rest: RestClient,
     update_status: Arc<RwLock<UpdateStatusSnapshot>>,
+    /// Serializes concurrent `update_service` calls so only one `run_update`
+    /// (and thus one `docker pull`) is in flight at a time. An owned guard is
+    /// moved into the spawned task and released when it finishes.
+    update_lock: Arc<Mutex<()>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -428,6 +432,7 @@ impl ProxyPoolMcp {
             geoip: config.geoip,
             rest: RestClient::new(config.upstream_api_url),
             update_status: Arc::new(RwLock::new(UpdateStatusSnapshot::never_triggered())),
+            update_lock: Arc::new(Mutex::new(())),
             tool_router: Self::tool_router(),
         }
     }
@@ -867,33 +872,53 @@ impl ProxyPoolMcp {
             }));
         }
 
-        // Run the pull + Watchtower trigger in the background so the MCP call
-        // returns immediately; the client polls `update_status` for the result.
-        // The MCP process is separate from proxy-pool now, so this task survives
-        // the container recreation and records the terminal snapshot.
-        self.record_update_status(UpdateStatusSnapshot::in_progress(&config))
-            .await;
-        let update_status = self.update_status.clone();
-        let cfg = config.clone();
-        tokio::spawn(async move {
-            let timeout = std::time::Duration::from_secs(UPDATE_SERVICE_TIMEOUT_SECS);
-            if tokio::time::timeout(timeout, run_update(update_status.clone(), cfg.clone()))
-                .await
-                .is_err()
-            {
-                *update_status.write().await = UpdateStatusSnapshot::failed(
-                    &cfg,
-                    format!("update timed out after {UPDATE_SERVICE_TIMEOUT_SECS}s"),
-                );
+        // Serialize concurrent `update_service` calls: only one `run_update`
+        // (and thus one `docker pull`) may be in flight at a time. `try_lock_owned`
+        // avoids queueing — a second concurrent call returns `already_in_progress`
+        // instead of spawning a duplicate pull that would stall on the same
+        // image layers and time out after UPDATE_SERVICE_TIMEOUT_SECS.
+        let lock = self.update_lock.clone();
+        match lock.try_lock_owned() {
+            Ok(guard) => {
+                self.record_update_status(UpdateStatusSnapshot::in_progress(&config))
+                    .await;
+                let update_status = self.update_status.clone();
+                let cfg = config.clone();
+                tokio::spawn(async move {
+                    // Hold the owned guard for the whole task; dropping it here
+                    // releases the serialization gate.
+                    let _guard = guard;
+                    let timeout = std::time::Duration::from_secs(UPDATE_SERVICE_TIMEOUT_SECS);
+                    if tokio::time::timeout(timeout, run_update(update_status.clone(), cfg.clone()))
+                        .await
+                        .is_err()
+                    {
+                        *update_status.write().await = UpdateStatusSnapshot::failed(
+                            &cfg,
+                            format!("update timed out after {UPDATE_SERVICE_TIMEOUT_SECS}s"),
+                        );
+                    }
+                });
+                to_json(serde_json::json!({
+                    "status": "update_started",
+                    "message": "Update started in the background. Poll update_status for progress and the result.",
+                    "image": config.image,
+                    "container_name": config.container_name,
+                }))
             }
-        });
-
-        to_json(serde_json::json!({
-            "status": "update_started",
-            "message": "Update started in the background. Poll update_status for progress and the result.",
-            "image": config.image,
-            "container_name": config.container_name,
-        }))
+            Err(_) => {
+                // Another update_service run is in flight; do not spawn a second
+                // docker pull and do not rewrite the in_progress snapshot.
+                let snap = self.update_status.read().await.clone();
+                to_json(serde_json::json!({
+                    "status": "already_in_progress",
+                    "message": "Another update_service run is in flight; not starting a duplicate docker pull.",
+                    "recorded_at_unix_secs": snap.recorded_at_unix_secs,
+                    "image": config.image,
+                    "container_name": config.container_name,
+                }))
+            }
+        }
     }
 
     #[tool(
@@ -1048,6 +1073,10 @@ const PULL_RETRY_BACKOFF_SECS: u64 = 3;
 /// Background body of `update_service`: inspect → pull → compare → trigger
 /// Watchtower, writing the terminal snapshot into `update_status`.
 async fn run_update(update_status: Arc<RwLock<UpdateStatusSnapshot>>, config: UpdateServiceConfig) {
+    // TODO(F3): propagate a CancellationToken into docker_api_post/read_http_response
+    // so an in-flight `docker pull` aborts on timeout/cancel instead of
+    // relying solely on the outer tokio::time::timeout. See task
+    // 08-03-update-service-serialize.
     async fn set(status: &Arc<RwLock<UpdateStatusSnapshot>>, snapshot: UpdateStatusSnapshot) {
         *status.write().await = snapshot;
     }
@@ -2134,6 +2163,22 @@ mod tests {
         assert_eq!(config.image_tag, "test");
         assert_eq!(config.watchtower_url, "http://watchtower/v1/update");
         assert_eq!(config.watchtower_token.as_deref(), Some("secret"));
+    }
+
+    #[tokio::test]
+    async fn test_update_lock_serializes_concurrent_runs() {
+        let lock: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
+        // First acquisition succeeds.
+        let g1 = lock.clone().try_lock_owned();
+        assert!(g1.is_ok(), "first try_lock_owned should succeed");
+        // While the first guard is held, a second concurrent acquisition fails
+        // (this is the condition that makes update_service return already_in_progress).
+        let g2 = lock.clone().try_lock_owned();
+        assert!(g2.is_err(), "second try_lock_owned while held should fail");
+        // Dropping the first guard releases the lock; a subsequent acquisition succeeds.
+        drop(g1.unwrap());
+        let g3 = lock.clone().try_lock_owned();
+        assert!(g3.is_ok(), "try_lock_owned after drop should succeed again");
     }
 
     #[test]
