@@ -369,3 +369,39 @@ Closed scenario-quality-tiers: any/standard/premium exit tables, dual-parse rout
 ### Next Steps
 
 - None - task complete
+
+
+## Session 10: WARP auto-register + quality dashboard + update_service 并发串行化
+
+**Date**: 2026-08-04
+**Task**: WARP auto-register + quality dashboard + update_service 并发串行化
+**Package**: proxy-core
+**Branch**: `main`
+
+### Summary
+
+三任务完成并上线 dev(70fd386):(1) feat(warp) 8b848db — WARP 自动注册+x25519-dalek+sing-box(bollard 编排),dev 实测 3/3 healthy;(2) feat(web) 65e0927 — 质量看板只读 UI(Dashboard 质量摘要卡片 + Proxies 近期趋势列,quality/score.trend 数据契约在线);(3) fix(mcp) 70fd386 — update_service 并发串行化(Arc<Mutex<()>> + try_lock_owned),根除并发 docker pull 在 dev daemon 竞争卡 300s 坑,端到端验证并发第二次返回 already_in_progress。期间定位真实部署链路:proxy-mcp 自 docker pull /images/create + Watchtower recreate(--http-api-update 无 --interval 不轮询),native curl :9000 绕 LLM-bound 60s 桥接超时。memory 修正 dev-verification-tailnet 错误判断,记录 warp 落地。
+
+### Main Changes
+
+(Add details)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `8b848db` | (see git log) |
+| `65e0927` | (see git log) |
+| `70fd386` | (see git log) |
+
+### Testing
+
+- [OK] (Add test results)
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
