@@ -577,7 +577,22 @@
 > 可用性收敛期 P0-A/B/C 主线：A/B Done；**C 见 §Now**。  
 > 开工须 `task.py start`，禁止未 start 即写 Now。
 
-（当前无排队 Ready 的 P0 项。Later 见下。）
+### `feedback-loop-closure`（父，P0，跨 crate）
+
+闭环审查（2026-08-04）落地任务集：收敛「反馈→状态→选择」回路。父任务 `.trellis/tasks/08-04-feedback-loop-closure` 拥有任务地图与跨 child 验收；**父任务不作为实现目标**，按子任务逐个 `task.py start`。8 个 child 均已完成 `prd.md`/`implement.md`（C1/C3 另有 `design.md`）：
+
+| 顺序 | Child | P | 一句话 |
+|---|---|---|---|
+| 1 | `08-04-cleanup-low-score-direction` | P0 | cleanup 扫描方向修正（升序取低分） |
+| 2 | `08-04-pending-encrypted-reclaim` | P0 | pending ZSet 成员回收（ZREM） |
+| 3a | `08-04-circuit-reset-wired` | P0 | 熔断复位接线 + alive 语义统一 |
+| 3b | `08-04-xray-active-failure-persists` | P0 | active 首次复验失败写 store + 网关读冷却（与 3a 同 WIP） |
+| 4 | `08-04-status-counts-consistency` | P1 | 计数器同源 + selectable/total |
+| 5 | `08-04-xray-registry-rebuild-on-restart` | P1 | 状态/tier 取自 Redis 而非内存 |
+| 6 | `08-04-dead-config-cleanup` | P1 | 死配置清理 + drift guard |
+| 7 | `08-04-dead-code-removal` | P2 | ewma/WarpChain/warp_chain_* 等删除 |
+
+开工须用户确认后经 `task.py start` 写入 §Now；可用性收敛期 1-WIP 不变。评估项（C9 机场续费 / C10 hysteria 报告 / C11 dedup_key / C12 add 原子化）见父任务 `implement.md`，不在本队列。
 
 ## Next
 
