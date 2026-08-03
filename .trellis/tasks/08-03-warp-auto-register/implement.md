@@ -129,3 +129,34 @@ docker compose -f deploy/docker-compose.yml config -q
 - 阶段 4 完:orchestrator 单独可编译 → 接主线前 review。
 - 阶段 6 完:全 workspace 全绿 → 进阶段 7 提交。
 - 阶段 7 只读验证通过 → 任务完成。
+
+## 实施状态(2026-08-03 收尾)
+
+**代码侧完成(阶段 0–6 + 7.1–7.4)**
+
+| 阶段 | 状态 | 凭证 |
+|------|------|------|
+| 0.1–0.3 依赖与模块声明 | ✅ | `cargo build -p proxy-core` 通过;`bollard`/`x25519-dalek` 入 workspace |
+| 1.1–1.3 注册+账号模型 | ✅ | `register::tests` 6 个 + `account::tests` 3 个,含空字段拒绝 |
+| 2.1 sing-box config 生成 | ✅ | `config_gen::tests` 5 个,含 reserved 长度/空 v4/空 private_key 拒绝 |
+| 3.1 WarpAutoRegisterConfig | ✅ | `config::tests` 全绿;`auto_register.enabled` 默认 false 向后兼容 |
+| 4.1–4.2 Docker 编排 | ✅ | `orchestrator::tests` 8 个(reconcile diff/upsert/port 计算);`connect()` 失败 graceful degrade 不 panic |
+| 5.1–5.3 接线与生命周期 | ✅ | `main.rs` spawn orchestrator;`health.rs` re-register 信号;`models.rs` 加 `registered_at` |
+| 6.1 compose 移除静态 warp-1 | ✅ | `docker compose config -q` 通过 |
+| 6.2 集成测试(需 docker) | ⏸️ 跳过 | 无 docker 的环境自动 skip,CI 不红(按设计) |
+| 6.3 happy/error-path 回归 | ✅ | `register::tests::parse_register_response_rejects_empty_*` 钉死空响应拒绝 |
+| 6.4 docs/warp-auto-register.md | ✅ | 93 行启用/回滚/故障排查文档 |
+| 7.1 本地全绿 | ✅ | `cargo test --workspace --all-targets` ok;`cargo clippy --workspace --all-targets -- -D warnings` 零警告;`cargo fmt --check` |
+| 7.2 conventional commit | ✅ | `feat(warp): add WARP auto-registration and sing-box orchestration` |
+| 7.3 push | ✅ | commit `8b848db` → `origin/main`(本项目 git 历史惯例为 main 直推触发 CI) |
+| 7.4 CI 镜像构建 | ✅ | run `30811466176` conclusion=success,新镜像已推 GHCR |
+
+**延期项(由 operator 后续接手)**
+
+| 阶段 | 状态 | 原因 |
+|------|------|------|
+| 7.5 后半 `update_service` 拉新镜像 | ⏸️ | dev 当前 `update_enabled=false`,`mcp__proxy-pool__update_service` 被禁用;需 operator 设 `PROXY_POOL_UPDATE_ENABLED=true` 重启容器 |
+| 7.6 端到端(warp healthy_count via auto-register、pool 抽样) | ⏸️ | 依赖 7.5 完成;dev 现跑旧镜像 `9793212`,无 warp auto-register 代码上线 |
+| 7.7 失败检查 | ✅ | 无失败,无需重启 |
+
+只读状态(2026-08-03):dev `git_hash=9793212`、`update_enabled=false`、`warp configured=1 healthy=1`(静态 warp-1,旧 compose)、`/api/readyz=ok`、pool 词 degraded(total=47)、xray 9/10 failed(已知 xray 问题,与本任务无关)。代码侧到此收尾;上线 dev + 端到端验证由 operator 启用 update_service 后接续。
