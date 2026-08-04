@@ -66,12 +66,125 @@ impl PendingStore {
         let c: u64 = conn.zcard(&key).await?;
         Ok(c as usize)
     }
+
+    /// Retrieve all pending nodes for a given protocol label, ascending by score.
+    ///
+    /// Unlike [`get_pending`](Self::get_pending) this is not capped by a limit —
+    /// used by reconcile to see the full roster so stale members can be removed.
+    pub async fn all_pending(&self, protocol_label: &str) -> Result<Vec<SubscriptionProxy>> {
+        let key = Self::redis_key(protocol_label);
+        let mut conn = self.conn.clone();
+        let members: Vec<String> = conn.zrange(&key, 0, -1).await?;
+        let mut result = Vec::with_capacity(members.len());
+        for m in members {
+            match serde_json::from_str::<SubscriptionProxy>(&m) {
+                Ok(p) => result.push(p),
+                Err(e) => tracing::warn!("failed to parse pending proxy from redis: {e}"),
+            }
+        }
+        Ok(result)
+    }
+
+    /// Remove a single pending member by its exact JSON string.
+    ///
+    /// Returns `true` when the member was present and removed. The `member` must
+    /// match exactly what [`store_batch`](Self::store_batch) wrote
+    /// (`serde_json::to_string(node)`), so callers should pass the raw stored
+    /// string rather than re-serializing a parsed node.
+    pub async fn remove_member_json(&self, protocol_label: &str, member: &str) -> Result<bool> {
+        let key = Self::redis_key(protocol_label);
+        let mut conn = self.conn.clone();
+        let removed: i64 = conn.zrem(&key, member).await?;
+        Ok(removed > 0)
+    }
+
+    /// Reconcile the pending roster for a label against the set of dedup keys
+    /// that should remain.
+    ///
+    /// Reads every member of `pending:encrypted:{label}`, and for each member
+    /// whose [`dedup_key`](SubscriptionProxy::dedup_key) is NOT in
+    /// `keep_dedup_keys`, removes the RAW member string from the ZSet. Members
+    /// are matched by dedup key (not string equality) so credential rotation
+    /// keeps a logical node alive, while nodes genuinely dropped from the
+    /// subscription are reclaimed. Returns the number of members removed.
+    pub async fn reconcile(
+        &self,
+        protocol_label: &str,
+        keep_dedup_keys: &std::collections::HashSet<String>,
+    ) -> Result<usize> {
+        let key = Self::redis_key(protocol_label);
+        let mut conn = self.conn.clone();
+        let members: Vec<String> = conn.zrange(&key, 0, -1).await?;
+        let mut removed = 0usize;
+        for m in &members {
+            if let Ok(node) = serde_json::from_str::<SubscriptionProxy>(m)
+                && !keep_dedup_keys.contains(&node.dedup_key())
+            {
+                let n: i64 = conn.zrem(&key, m).await?;
+                removed += (n > 0) as usize;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proxy_core::models::Protocol;
+    use std::collections::HashSet;
+
+    /// Open a connection to a dedicated test Redis db so `pending:encrypted:*`
+    /// writes stay isolated from any app data in db 0. Skips if Redis is
+    /// unavailable.
+    async fn test_redis_conn_db(db: u8) -> Option<redis::aio::MultiplexedConnection> {
+        let url = format!("redis://127.0.0.1:6379/{db}");
+        let Ok(client) = redis::Client::open(url) else {
+            return None;
+        };
+        client.get_multiplexed_async_connection().await.ok()
+    }
+
+    fn ss_node(host: &str) -> SubscriptionProxy {
+        SubscriptionProxy::Shadowsocks {
+            host: host.into(),
+            port: 8388,
+            method: "aes-256-gcm".into(),
+            password: "mypassword".into(),
+            plugin: None,
+            plugin_opts: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_removes_non_kept_members() {
+        let Some(mut conn) = test_redis_conn_db(9).await else {
+            eprintln!("skipping test_reconcile_removes_non_kept_members: no local Redis");
+            return;
+        };
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+        let store = PendingStore::new(conn.clone());
+
+        let a = ss_node("a.example.com");
+        let b = ss_node("b.example.com");
+        let c = ss_node("c.example.com");
+        store
+            .store_batch(&[a.clone(), b.clone(), c.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.count_pending("ss").await.unwrap(), 3);
+
+        // Keep only B's logical node; A and C must be reclaimed.
+        let keep: HashSet<String> = [b.dedup_key()].into_iter().collect();
+        let removed = store.reconcile("ss", &keep).await.unwrap();
+        assert_eq!(removed, 2);
+
+        let remaining = store.all_pending("ss").await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].dedup_key(), b.dedup_key());
+
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+    }
 
     #[test]
     fn test_subscription_proxy_serialization_roundtrip() {

@@ -638,6 +638,19 @@ impl OutboundSync {
                     )
                     .await;
                 self.mark_validation_failed(tag.to_string()).await;
+                // Best-effort reclaim of the pending member so a known-bad node
+                // does not re-activate within the same refresh interval. The
+                // next subscription refresh_all re-stores it via store_batch if
+                // it is still in the source, so this is a backoff, not a loss.
+                // StaleRemoved is intentionally skipped: the member is already
+                // absent (that is why the node is stale).
+                if let Err(e) = self
+                    .pending_store
+                    .remove_member_json(&node.protocol_label, &node.raw_config)
+                    .await
+                {
+                    tracing::warn!("outbound_sync: failed to remove pending member for {tag}: {e}");
+                }
             }
         }
 

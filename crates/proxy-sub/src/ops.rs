@@ -356,7 +356,7 @@ impl SubscriptionOpsHandle {
         };
         let report = {
             let mut source = self.source.lock().await;
-            self.exec_entry(&entry, &mut source, mode).await
+            self.exec_entry(&entry, &mut source, mode, None).await
         };
         self.state.update_report(report.clone()).await;
         Ok(Some(report))
@@ -369,10 +369,32 @@ impl SubscriptionOpsHandle {
         let entries = self.state.entries().await;
         let mut reports = Vec::with_capacity(entries.len());
         let mut source = self.source.lock().await;
+        // Cross-source union of staged-encrypted dedup keys (label -> keys) so
+        // pending reconciliation only removes members no source provided this
+        // pass. Reconcile must run once here, after the full loop, because
+        // multiple sources write to the same `pending:encrypted:{label}` ZSet.
+        let mut keep: HashMap<String, HashSet<String>> = HashMap::new();
         for entry in entries {
-            let report = self.exec_entry(&entry, &mut source, mode).await;
+            let report = self
+                .exec_entry(&entry, &mut source, mode, Some(&mut keep))
+                .await;
             self.state.update_report(report.clone()).await;
             reports.push(report);
+        }
+        if mode.applies() {
+            for label in ["ss", "vmess", "trojan", "vless"] {
+                // Missing label -> empty keep set -> reconcile clears all pending
+                // members for that label (no source provided it this pass).
+                let keep_keys = keep.entry(label.to_string()).or_default().clone();
+                match self.pending.reconcile(label, &keep_keys).await {
+                    Ok(removed) => {
+                        if removed > 0 {
+                            tracing::info!("reconciled {removed} pending {label} members");
+                        }
+                    }
+                    Err(e) => tracing::warn!("pending reconcile failed for {label}: {e}"),
+                }
+            }
         }
         reports
     }
@@ -382,6 +404,7 @@ impl SubscriptionOpsHandle {
         entry: &SubscriptionSourceEntry,
         source: &mut SubscriptionSource,
         mode: SubscriptionRefreshMode,
+        keep: Option<&mut HashMap<String, HashSet<String>>>,
     ) -> SubscriptionSourceReport {
         run_entry(
             entry,
@@ -391,6 +414,7 @@ impl SubscriptionOpsHandle {
             &self.validator,
             &self.admit,
             mode,
+            keep,
         )
         .await
     }
@@ -555,6 +579,7 @@ pub async fn subscription_ops_loop(config: SubscriptionConfig, ops: Subscription
     }
 }
 
+#[allow(clippy::too_many_arguments)] // `keep` is the C4 reconcile accumulator
 async fn run_entry(
     entry: &SubscriptionSourceEntry,
     source: &mut SubscriptionSource,
@@ -563,6 +588,7 @@ async fn run_entry(
     validator: &Validator,
     admit: &BasicAdmitConfig,
     mode: SubscriptionRefreshMode,
+    mut keep: Option<&mut HashMap<String, HashSet<String>>>,
 ) -> SubscriptionSourceReport {
     let started_at = Utc::now();
     let timer = Instant::now();
@@ -621,6 +647,14 @@ async fn run_entry(
                 if mode.applies() {
                     staged_basics.extend(basics.into_iter().map(|p| (p, "direct-link".into())));
                     if !encrypted.is_empty() {
+                        if let Some(ref mut keep_map) = keep {
+                            for p in &encrypted {
+                                keep_map
+                                    .entry(p.protocol_label().to_string())
+                                    .or_default()
+                                    .insert(p.dedup_key());
+                            }
+                        }
                         staged_encrypted.push((encrypted, "direct-link".into()));
                     }
                 }
@@ -671,6 +705,14 @@ async fn run_entry(
         if mode.applies() {
             staged_basics.extend(basics.into_iter().map(|proxy| (proxy, display_url.clone())));
             if !encrypted.is_empty() {
+                if let Some(ref mut keep_map) = keep {
+                    for p in &encrypted {
+                        keep_map
+                            .entry(p.protocol_label().to_string())
+                            .or_default()
+                            .insert(p.dedup_key());
+                    }
+                }
                 staged_encrypted.push((encrypted, display_url));
             }
         }
