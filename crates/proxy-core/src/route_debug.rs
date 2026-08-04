@@ -902,7 +902,7 @@ impl UpstreamSelector {
                     proxies
                         .into_iter()
                         .filter(|proxy| {
-                            !proxy.circuit_open
+                            !circuit::is_circuit_open(proxy)
                                 && proxy.encrypted_state.is_none()
                                 && !pool_proxy_cooldown_active(
                                     &failed_until,

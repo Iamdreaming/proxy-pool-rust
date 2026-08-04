@@ -158,6 +158,23 @@ fn carry_forward_history(incoming: &Proxy, existing: Option<&Proxy>) -> Proxy {
     merged
 }
 
+/// Reset a tripped circuit breaker once its recovery window has elapsed.
+///
+/// C1: the breaker's `reset` was never called at runtime (the only caller,
+/// `mark_success_with_circuit`, is dead), so `circuit_open` stayed `true`
+/// forever even after `circuit_open_until` passed. This in-place reset runs
+/// on every `add` so a successful re-add (scheduler revalidate, xray active
+/// revalidation, subscription/fetch refresh) re-enters selection across all
+/// consumers that use the time-aware `is_circuit_open` — and, after C1-b/C1-c,
+/// the gateway free-pool and `apply_filter` alive check too. A breaker still
+/// within its open window is left tripped.
+fn maybe_reset_circuit(proxy: &mut Proxy) {
+    if proxy.circuit_open && !circuit::is_circuit_open(proxy) {
+        proxy.circuit_open = false;
+        proxy.circuit_open_until = None;
+    }
+}
+
 fn retention_decision(proxy: &Proxy, score: f64, min_score: f64) -> RetentionDecision {
     if hard_failure_evict(proxy) {
         RetentionDecision::HardFailureEvict
@@ -478,6 +495,11 @@ impl ProxyStore {
     pub async fn add(&self, proxy: &Proxy) -> anyhow::Result<()> {
         let existing = self.take_existing(&proxy.protocol, proxy).await?;
         let mut merged = carry_forward_history(proxy, existing.as_ref());
+
+        // C1: reset a tripped breaker once its recovery window has elapsed so a
+        // successful re-add re-enters selection (covers scheduler revalidate,
+        // xray active revalidation, and subscription/fetch refresh).
+        maybe_reset_circuit(&mut merged);
 
         // Only record a sample for a genuinely-validated incoming proxy; keying
         // this on the original input (not `merged`) avoids adding a spurious
@@ -1014,7 +1036,7 @@ fn apply_filter(proxies: Vec<Proxy>, filter: &ProxyFilter, weights: &ScoreWeight
             {
                 return false;
             }
-            if filter.alive == Some(true) && p.circuit_open {
+            if filter.alive == Some(true) && circuit::is_circuit_open(p) {
                 return false;
             }
             true
@@ -1704,6 +1726,101 @@ mod tests {
         );
 
         // Clean up the isolated db.
+        let mut conn = store.conn();
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+    }
+
+    // -- circuit reset on add (C1) --
+
+    #[test]
+    fn maybe_reset_circuit_clears_expired_trip() {
+        // Tripped with a recovery window that has passed -> reset.
+        let now = chrono::Utc::now();
+        let mut proxy = make_proxy("203.0.113.1", 8080);
+        proxy.circuit_open = true;
+        proxy.circuit_open_until = Some(now - chrono::Duration::seconds(10));
+        maybe_reset_circuit(&mut proxy);
+        assert!(!proxy.circuit_open);
+        assert!(proxy.circuit_open_until.is_none());
+    }
+
+    #[test]
+    fn maybe_reset_circuit_keeps_active_trip() {
+        // Tripped within the recovery window -> stays tripped.
+        let now = chrono::Utc::now();
+        let mut proxy = make_proxy("203.0.113.2", 8080);
+        proxy.circuit_open = true;
+        proxy.circuit_open_until = Some(now + chrono::Duration::seconds(60));
+        maybe_reset_circuit(&mut proxy);
+        assert!(proxy.circuit_open);
+        assert!(proxy.circuit_open_until.is_some());
+    }
+
+    #[test]
+    fn maybe_reset_circuit_noop_when_closed() {
+        // Not tripped -> no change.
+        let mut proxy = make_proxy("203.0.113.3", 8080);
+        proxy.circuit_open = false;
+        proxy.circuit_open_until = None;
+        maybe_reset_circuit(&mut proxy);
+        assert!(!proxy.circuit_open);
+        assert!(proxy.circuit_open_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn circuit_recovers_after_window_on_add() {
+        let Some(mut conn) = test_redis_conn_db(9).await else {
+            eprintln!("skipping circuit_recovers_after_window_on_add: no local Redis");
+            return;
+        };
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+        let store = ProxyStore::new(
+            conn.clone(),
+            default_weights(),
+            0.3,
+            CircuitBreakerConfig::default(),
+        );
+
+        // A healthy-then-tripped proxy with an EXPIRED recovery window.
+        let now = chrono::Utc::now();
+        let mut proxy = make_proxy("203.0.113.10", 8080);
+        proxy.success_count = 100;
+        proxy.fail_count = 0;
+        proxy.latency_ms = Some(30.0);
+        proxy.anonymity = Some(Anonymity::Elite);
+        proxy.last_check = Some(now);
+        proxy.circuit_open = true;
+        proxy.circuit_open_until = Some(now - chrono::Duration::seconds(10));
+
+        // add() must reset the expired breaker and store the proxy as selectable.
+        store.add(&proxy).await.unwrap();
+
+        // All three selection paths must return it (was excluded before reset).
+        let best = store.get_best(Protocol::Http).await.unwrap();
+        assert!(best.is_some(), "get_best must return the recovered proxy");
+        assert!(
+            !best.as_ref().unwrap().circuit_open,
+            "get_best result must have circuit_open=false"
+        );
+
+        let rand = store.get_random(Protocol::Http).await.unwrap();
+        assert!(rand.is_some(), "get_random must return the recovered proxy");
+
+        // apply_filter alive=true path (used by get_best_proxy/get_proxy).
+        use crate::models::ProxyFilter;
+        let filter = ProxyFilter {
+            alive: Some(true),
+            ..Default::default()
+        };
+        let filtered = store
+            .get_best_filtered(Protocol::Http, &filter)
+            .await
+            .unwrap();
+        assert!(
+            filtered.is_some(),
+            "get_best_filtered(alive=true) must return the recovered proxy"
+        );
+
         let mut conn = store.conn();
         let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
     }
