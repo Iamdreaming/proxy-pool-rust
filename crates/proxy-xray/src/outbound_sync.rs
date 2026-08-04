@@ -581,6 +581,23 @@ impl OutboundSync {
                         tracing::debug!(
                             "outbound_sync: active health fail for {tag} port={local_port} streak={streak}"
                         );
+                        // C3: persist the first active revalidation failure so
+                        // fail_count/last_check advance and the breaker can back
+                        // the gateway off, instead of waiting for the 2nd
+                        // consecutive failure or the 15-min route-eligibility
+                        // window. Do NOT teardown here — the 2-consecutive D1
+                        // gate above remains the escalation path. `probe` carries
+                        // the stored encrypted_config when the pool entry exists
+                        // (built from existing_by_port), so this preserves it.
+                        if let Err(e) = self
+                            .proxy_store
+                            .mark_failed_with_circuit(&probe, ACTIVE_HEALTH_FAIL_REASON)
+                            .await
+                        {
+                            tracing::warn!(
+                                "outbound_sync: failed to persist active health failure for {tag}: {e}"
+                            );
+                        }
                     }
                 }
             }
