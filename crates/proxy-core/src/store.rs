@@ -2,7 +2,7 @@
 
 use crate::circuit::{self, CircuitBreakerConfig};
 use crate::config::ScoreWeights;
-use crate::models::{Anonymity, Protocol, Proxy, ProxyFilter, QualityTrend};
+use crate::models::{Anonymity, EncryptedProxyState, Protocol, Proxy, ProxyFilter, QualityTrend};
 use redis::AsyncCommands;
 use redis::aio::MultiplexedConnection;
 use serde::{Deserialize, Serialize};
@@ -792,6 +792,24 @@ impl ProxyStore {
                     && p.encrypted_state.is_none()
                     && score(p, &self.weights) >= self.min_score
             })
+            .count();
+        Ok(n)
+    }
+
+    /// Count xray-relayed active nodes persisted in the Socks5 pool.
+    ///
+    /// C6: the in-memory `XrayStatusRegistry` resets to empty on process
+    /// restart, so `service_status.xray.active_nodes` reported 0 while the
+    /// nodes persist in Redis `proxies:socks5` with `EncryptedProxyState::Active`
+    /// and `try_xray` still routes to them. This counts those persisted active
+    /// nodes so status/tier stay consistent with the actual pool after restart.
+    /// Only Socks5 is scanned because xray nodes are stored as
+    /// `127.0.0.1:<port>` Socks5 entries.
+    pub async fn count_xray_active(&self) -> anyhow::Result<usize> {
+        let proxies = self.all(Protocol::Socks5).await?;
+        let n = proxies
+            .into_iter()
+            .filter(|p| matches!(p.encrypted_state, Some(EncryptedProxyState::Active { .. })))
             .count();
         Ok(n)
     }
@@ -1921,6 +1939,65 @@ mod tests {
             store.selectable_count(Protocol::Socks5).await.unwrap(),
             0,
             "encrypted xray loopback nodes are not free-pool selectable"
+        );
+
+        let mut conn = store.conn();
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+    }
+
+    // -- xray active count from Redis (C6) --
+
+    #[tokio::test]
+    async fn count_xray_active_reads_persisted_active_nodes() {
+        // C6: after a restart the in-memory XrayStatusRegistry is empty, but
+        // active xray nodes persist in `proxies:socks5` with
+        // EncryptedProxyState::Active. count_xray_active must read them from
+        // Redis so service_status.xray.active_nodes stays consistent.
+        let Some(mut conn) = test_redis_conn_db(9).await else {
+            eprintln!("skipping count_xray_active test: no local Redis");
+            return;
+        };
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+        let store = ProxyStore::new(
+            conn.clone(),
+            default_weights(),
+            0.3,
+            CircuitBreakerConfig::default(),
+        );
+        let now = chrono::Utc::now();
+
+        // Two Active xray loopback nodes (different local ports).
+        for port in [1080u16, 1081] {
+            let mut p = make_proxy("127.0.0.1", port);
+            p.protocol = Protocol::Socks5;
+            p.encrypted_state = Some(EncryptedProxyState::Active {
+                local_socks5_port: port,
+            });
+            p.success_count = 100;
+            p.fail_count = 0;
+            p.latency_ms = Some(20.0);
+            p.last_check = Some(now);
+            store.add(&p).await.unwrap();
+        }
+        // One Failed xray node — must NOT count as active.
+        let mut failed = make_proxy("127.0.0.1", 1082);
+        failed.protocol = Protocol::Socks5;
+        failed.encrypted_state = Some(EncryptedProxyState::Failed);
+        failed.last_check = Some(now);
+        store.add(&failed).await.unwrap();
+        // One plain (non-encrypted) Socks5 proxy — must NOT count as xray active.
+        let mut plain = make_proxy("127.0.0.1", 1083);
+        plain.protocol = Protocol::Socks5;
+        plain.success_count = 100;
+        plain.fail_count = 0;
+        plain.latency_ms = Some(20.0);
+        plain.last_check = Some(now);
+        store.add(&plain).await.unwrap();
+
+        assert_eq!(
+            store.count_xray_active().await.unwrap(),
+            2,
+            "only the two Active encrypted xray nodes count"
         );
 
         let mut conn = store.conn();

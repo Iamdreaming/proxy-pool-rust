@@ -323,10 +323,24 @@ async fn service_status(state: &AppState) -> proxy_core::status::ServiceStatus {
 }
 
 async fn xray_snapshot(state: &AppState) -> XrayStatusSnapshot {
-    match &state.xray_status {
+    let mut snapshot = match &state.xray_status {
         Some(registry) => registry.snapshot(true, 20).await,
         None => XrayStatusSnapshot::disabled(),
+    };
+    // C6: the in-memory registry resets to empty on restart, so its
+    // active_nodes underreports the xray nodes that persist in Redis
+    // `proxies:socks5` with EncryptedProxyState::Active. Override the count
+    // from the durable store so service_status.xray and PoolTier stay
+    // consistent with what try_xray can actually route to. Other lifecycle
+    // fields (failed/removed/activating/recent) stay from the registry since
+    // they are runtime logs with no Redis equivalent. Fail-open: on Redis
+    // error keep the registry's active_nodes.
+    if snapshot.enabled
+        && let Ok(active) = state.store.count_xray_active().await
+    {
+        snapshot.active_nodes = active;
     }
+    snapshot
 }
 
 // ---------------------------------------------------------------------------
