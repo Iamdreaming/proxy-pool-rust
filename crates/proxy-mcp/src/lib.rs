@@ -7,7 +7,9 @@
 //! - GeoIP lookups
 //! - WARP status
 //!
-//! Supports both stdio and Streamable HTTP transports.
+//! Supports Streamable HTTP transport (the standalone `proxy-mcp-server`
+//! binary reads `MCP_HTTP_PORT` from the environment; `settings.mcp` is not
+//! consulted by the main process).
 
 pub mod rest_client;
 pub mod serve;

@@ -16,9 +16,15 @@ api:
   listen_host: "0.0.0.0"
   listen_port: 8000
 
+# MCP server is run as a SEPARATE container via the standalone
+# `proxy-mcp-server` binary, which reads `MCP_HTTP_PORT` from the environment
+# and only supports Streamable HTTP (no stdio transport). The `mcp:` block
+# below is NOT read by the main `proxy-server` process; it is retained for
+# forward-compat. Configure the MCP port via the `MCP_HTTP_PORT` env var in
+# your compose/env instead.
 mcp:
-  transport: "both"          # stdio | http | both
-  http_port: 9000
+  transport: "http"           # unused by main process; MCP binary is HTTP-only
+  http_port: 9000             # unused; set MCP_HTTP_PORT env instead
 
 redis:
   url: "redis://redis:6379/0"
@@ -109,17 +115,20 @@ warp:
   health_check_timeout_sec: 10
   health_check_url: "https://www.cloudflare.com/cdn-cgi/trace"
   health_check_fail_threshold: 3
-  optimizer:
-    enabled: true
-    interval_sec: 21600           # 6h
-    scan_ports: [2408, 500, 1701, 4500]
-    max_loss_pct: 10
-    scan_threads: 100
-    assign: distinct              # distinct | shared
-    compose_file: deploy/warp/docker-compose.yml
-    scan_data_dir: deploy/warp/scan-data
-    state_path: deploy/warp/state.json
-    health_timeout_sec: 30
+  # WARP optimizer — UNIMPLEMENTED. The port-scan/assign/rewrite cycle is
+  # not wired at runtime; `enabled: true` has no effect. Retained for
+  # forward-compat. See ROADMAP `warp-ops-enhancement` (frozen).
+  # optimizer:
+  #   enabled: true
+  #   interval_sec: 21600           # 6h
+  #   scan_ports: [2408, 500, 1701, 4500]
+  #   max_loss_pct: 10
+  #   scan_threads: 100
+  #   assign: distinct              # distinct | shared
+  #   compose_file: deploy/warp/docker-compose.yml
+  #   scan_data_dir: deploy/warp/scan-data
+  #   state_path: deploy/warp/state.json
+  #   health_timeout_sec: 30
 
 geoip:
   database_path: "/app/geoip/GeoLite2-Country.mmdb"

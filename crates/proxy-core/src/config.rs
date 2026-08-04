@@ -130,9 +130,16 @@ pub struct ApiSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpSettings {
-    /// Transport mode: "stdio", "http", or "both".
+    // NOTE: the main `proxy-server` process does NOT start an MCP server or
+    // read these fields. MCP is served by the standalone `proxy-mcp-server`
+    // binary, which reads `MCP_HTTP_PORT` from the environment and only
+    // supports Streamable HTTP (no stdio transport). The fields are retained
+    // for forward-compat and old YAML compatibility, but setting them has no
+    // runtime effect. See ROADMAP `warp-ops-enhancement` / `mcp` notes.
+    /// Transport mode (unused by the main process; kept for YAML compat).
     #[serde(default = "default_mcp_transport")]
     pub transport: String,
+    /// MCP HTTP port (unused by the main process; MCP binary reads `MCP_HTTP_PORT`).
     #[serde(default = "default_mcp_http_port")]
     pub http_port: u16,
 }
@@ -301,6 +308,11 @@ pub struct WarpInstanceConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarpOptimizerConfig {
+    // NOTE: UNIMPLEMENTED. The optimizer port-scan/assign/rewrite cycle is
+    // not wired at runtime — `warp/` has no optimizer module and nothing reads
+    // `.optimizer`. The struct is retained for forward-compat and old YAML
+    // compatibility, but `enabled: true` has no effect. See ROADMAP
+    // `warp-ops-enhancement` (frozen).
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_optimizer_interval")]
@@ -605,9 +617,6 @@ pub struct CapabilityConfig {
     /// Master switch for capability tagging.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Probe targets during the normal validate pass.
-    #[serde(default)]
-    pub test_on_validate: bool,
     /// Probe targets during the revalidate pass.
     #[serde(default = "default_true")]
     pub test_on_revalidate: bool,
@@ -623,7 +632,6 @@ impl Default for CapabilityConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            test_on_validate: false,
             test_on_revalidate: true,
             top_k: default_capability_top_k(),
             targets: default_capability_targets(),

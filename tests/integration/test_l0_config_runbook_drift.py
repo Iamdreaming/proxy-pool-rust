@@ -118,6 +118,42 @@ def test_operator_docs_do_not_use_obsolete_update_image_field():
         assert "release.update_image" not in read_text(path)
 
 
+def test_example_settings_do_not_advertise_unimplemented_config():
+    """C7: example `enabled: true` switches must be read at runtime, or be
+    explicitly marked unimplemented/unused so operators are not misled."""
+    settings = read_text(REPO_ROOT / "config" / "settings.example.yaml")
+
+    # `warp.optimizer` is unimplemented — the example block must stay commented
+    # out and carry the UNIMPLEMENTED marker so no one re-enables it by mistake.
+    assert "optimizer:" not in _uncommented_lines(settings), (
+        "warp.optimizer is unimplemented; the example block must be commented out"
+    )
+    assert "UNIMPLEMENTED" in settings, (
+        "warp.optimizer example must mark the optimizer as UNIMPLEMENTED"
+    )
+
+    # `mcp.transport`/`mcp.http_port` are not read by the main process — the
+    # example must document this so operators use `MCP_HTTP_PORT` env instead.
+    assert "unused by main process" in settings, (
+        "mcp settings example must document they are unused by the main process"
+    )
+
+    # `capabilities.test_on_validate` was removed (scheduler only reads
+    # test_on_revalidate); the example must not advertise it.
+    assert "test_on_validate" not in settings, (
+        "test_on_validate was removed; example must not reference it"
+    )
+
+
+def _uncommented_lines(yaml_text: str) -> str:
+    """Return only non-comment, non-blank lines (leading '#' or blank stripped)."""
+    return "\n".join(
+        line
+        for line in yaml_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+
+
 def test_runbook_preserves_no_ssh_and_no_routine_update_boundary():
     runbook = read_text(RUNBOOK_FILE)
     normalized = squish(runbook)
