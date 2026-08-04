@@ -679,13 +679,28 @@ impl ProxyPoolMcp {
             .count(proxy_core::models::Protocol::Socks5)
             .await
             .unwrap_or(0);
+        let socks4_count = self
+            .store
+            .count(proxy_core::models::Protocol::Socks4)
+            .await
+            .unwrap_or(0);
+        // Selectable = not circuit-open, no encrypted_state, score >= min_score,
+        // summed across all protocols. Mirrors gateway free-pool eligibility and
+        // the REST /api/status pool.selectable field.
+        let mut selectable = 0usize;
+        for p in proxy_core::models::Protocol::all() {
+            selectable += self.store.selectable_count(*p).await.unwrap_or(0);
+        }
+        let total = http_count + https_count + socks5_count + socks4_count;
 
         to_json(serde_json::json!({
             "pool": {
                 "http": http_count,
                 "https": https_count,
                 "socks5": socks5_count,
-                "total": http_count + https_count + socks5_count,
+                "socks4": socks4_count,
+                "total": total,
+                "selectable": selectable,
             }
         }))
     }

@@ -139,7 +139,11 @@ pub struct PoolStatus {
     pub http: usize,
     pub https: usize,
     pub socks5: usize,
+    pub socks4: usize,
     pub total: usize,
+    /// Count of proxies a caller can actually select (not circuit-open, no
+    /// encrypted_state, scored >= min_score). Always <= `total`.
+    pub selectable: usize,
     /// Derived pool tier reflecting overseas exit reliability.
     pub tier: PoolTier,
 }
@@ -315,11 +319,26 @@ async fn collect_pool_status(store: &ProxyStore) -> Result<PoolStatus, String> {
     let http = count_protocol(store, Protocol::Http).await?;
     let https = count_protocol(store, Protocol::Https).await?;
     let socks5 = count_protocol(store, Protocol::Socks5).await?;
+    let socks4 = count_protocol(store, Protocol::Socks4).await?;
+    // Selectable = not circuit-open, no encrypted_state, score >= min_score,
+    // summed across all protocols (mirrors gateway free-pool eligibility).
+    let selectable = {
+        let mut n = 0usize;
+        for protocol in Protocol::all() {
+            n += store
+                .selectable_count(*protocol)
+                .await
+                .map_err(|e| format!("redis selectable scan failed: {e}"))?;
+        }
+        n
+    };
     Ok(PoolStatus {
         http,
         https,
         socks5,
-        total: http + https + socks5,
+        socks4,
+        total: http + https + socks5 + socks4,
+        selectable,
         tier: PoolTier::default(), // overridden in collect_service_status
     })
 }
@@ -744,7 +763,9 @@ mod tests {
                 http: 2,
                 https: 1,
                 socks5: 3,
+                socks4: 0,
                 total: 6,
+                selectable: 0,
                 tier: PoolTier::Stable,
             },
             quality: QualityStatus::default(),
@@ -773,6 +794,10 @@ mod tests {
         assert!(json.contains("\"redis\""));
         assert!(json.contains("\"warp\""));
         assert!(json.contains("\"xray\""));
+        // C5: pool status must expose socks4 and selectable so the count is
+        // consistent across REST /api/status and MCP service_status/pool_status.
+        assert!(json.contains("\"socks4\":0"));
+        assert!(json.contains("\"selectable\":0"));
     }
 
     #[test]
@@ -1006,7 +1031,9 @@ mod tests {
                 http: 2,
                 https: 1,
                 socks5: 3,
+                socks4: 0,
                 total: 6,
+                selectable: 0,
                 tier: PoolTier::Stable,
             },
             quality: QualityStatus {

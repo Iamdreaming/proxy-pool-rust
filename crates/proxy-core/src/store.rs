@@ -773,6 +773,29 @@ impl ProxyStore {
         Ok(c as usize)
     }
 
+    /// Count proxies a caller can actually select for this protocol.
+    ///
+    /// C5: `count` (ZCARD) includes circuit-open, below-min_score, and xray
+    /// loopback (`127.0.0.1`) encrypted nodes — not what `get_best`/`get_random`
+    /// or the gateway free-pool can return. `selectable_count` mirrors the
+    /// gateway `try_pool_candidates` eligibility: not circuit-open, no
+    /// `encrypted_state` (xray nodes are reached via the Xray branch, not the
+    /// free pool), and scored at or above `min_score`. Gateway cooldowns are
+    /// process-local/ephemeral and intentionally excluded from this durable
+    /// count. Sums across protocols for the `pool.selectable` status field.
+    pub async fn selectable_count(&self, protocol: Protocol) -> anyhow::Result<usize> {
+        let proxies = self.all(protocol).await?;
+        let n = proxies
+            .into_iter()
+            .filter(|p| {
+                !circuit::is_circuit_open(p)
+                    && p.encrypted_state.is_none()
+                    && score(p, &self.weights) >= self.min_score
+            })
+            .count();
+        Ok(n)
+    }
+
     /// Explain how this store scores a proxy with its configured policy.
     pub fn explain(&self, proxy: &Proxy) -> ScoreExplanation {
         explain_score(proxy, &self.weights, self.min_score)
@@ -1047,6 +1070,7 @@ fn apply_filter(proxies: Vec<Proxy>, filter: &ProxyFilter, weights: &ScoreWeight
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::EncryptedProxyState;
 
     fn default_weights() -> ScoreWeights {
         ScoreWeights {
@@ -1819,6 +1843,84 @@ mod tests {
         assert!(
             filtered.is_some(),
             "get_best_filtered(alive=true) must return the recovered proxy"
+        );
+
+        let mut conn = store.conn();
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+    }
+
+    // -- selectable count (C5) --
+
+    #[tokio::test]
+    async fn selectable_count_excludes_circuit_low_score_and_encrypted() {
+        let Some(mut conn) = test_redis_conn_db(9).await else {
+            eprintln!("skipping selectable_count test: no local Redis");
+            return;
+        };
+        let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+        let store = ProxyStore::new(
+            conn.clone(),
+            default_weights(),
+            0.3,
+            CircuitBreakerConfig::default(),
+        );
+        let now = chrono::Utc::now();
+
+        // 1) selectable: healthy, non-encrypted, score >= min_score.
+        let mut good = make_proxy("198.51.100.1", 8080);
+        good.success_count = 100;
+        good.fail_count = 0;
+        good.latency_ms = Some(20.0);
+        good.anonymity = Some(Anonymity::Elite);
+        good.last_check = Some(now);
+        store.add(&good).await.unwrap();
+
+        // 2) NOT selectable: circuit-open (within window).
+        let mut tripped = make_proxy("198.51.100.2", 8080);
+        tripped.success_count = 100;
+        tripped.fail_count = 0;
+        tripped.latency_ms = Some(20.0);
+        tripped.anonymity = Some(Anonymity::Elite);
+        tripped.last_check = Some(now);
+        tripped.circuit_open = true;
+        tripped.circuit_open_until = Some(now + chrono::Duration::seconds(60));
+        store.add(&tripped).await.unwrap();
+
+        // 3) NOT selectable: below min_score (fail-heavy, slow, no anonymity).
+        let mut low = make_proxy("198.51.100.3", 8080);
+        low.success_count = 0;
+        low.fail_count = 100;
+        low.latency_ms = Some(99_999.0);
+        low.anonymity = None;
+        low.last_check = Some(now);
+        store.add(&low).await.unwrap();
+
+        // 4) NOT selectable: encrypted (xray loopback) node — reached via the
+        //    Xray branch, not the free pool, so excluded from free-pool
+        //    selectable. Use Socks5 with encrypted_state.
+        let mut enc = make_proxy("127.0.0.1", 1080);
+        enc.protocol = Protocol::Socks5;
+        enc.encrypted_state = Some(EncryptedProxyState::Active {
+            local_socks5_port: 1080,
+        });
+        enc.success_count = 100;
+        enc.fail_count = 0;
+        enc.latency_ms = Some(20.0);
+        enc.anonymity = Some(Anonymity::Elite);
+        enc.last_check = Some(now);
+        store.add(&enc).await.unwrap();
+
+        // Http pool: good + tripped + low => only `good` is selectable.
+        assert_eq!(
+            store.selectable_count(Protocol::Http).await.unwrap(),
+            1,
+            "only the healthy non-encrypted Http proxy is selectable"
+        );
+        // Socks5 pool: only the encrypted node => 0 selectable (encrypted excluded).
+        assert_eq!(
+            store.selectable_count(Protocol::Socks5).await.unwrap(),
+            0,
+            "encrypted xray loopback nodes are not free-pool selectable"
         );
 
         let mut conn = store.conn();
