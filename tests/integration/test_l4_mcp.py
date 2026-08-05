@@ -60,16 +60,21 @@ class TestMcpPoolStatus:
         assert "http" in pool
         assert "https" in pool
         assert "socks5" in pool
+        assert "socks4" in pool
         assert "total" in pool
+        assert "selectable" in pool
 
     def test_pool_status_total_matches(self, mcp_client):
-        """Total count should equal sum of protocol counts."""
+        """Total count should equal sum of protocol counts (incl. socks4)."""
         result = mcp_client.call_tool("pool_status")
         text = _extract_text(result)
         data = json.loads(text)
         pool = data["pool"]
-        expected_total = pool["http"] + pool["https"] + pool["socks5"]
+        expected_total = pool["http"] + pool["https"] + pool["socks5"] + pool["socks4"]
         assert pool["total"] == expected_total
+        # C5: selectable is the count callers can actually select.
+        assert "selectable" in pool
+        assert pool["selectable"] <= pool["total"]
 
 
 class TestMcpServiceStatus:
@@ -248,8 +253,10 @@ class TestMcpSubscriptions:
         )
         text = _extract_text(result)
         data = json.loads(text)
-        assert data["status"] in ("not_found", "unavailable")
-        assert data["source"] == "missing-source"
+        # MCP rest_result maps any upstream non-2xx (incl. 404) to a generic
+        # {"status":"error","message":...} without echoing the source id, so
+        # accept "error" alongside the structured not_found/unavailable.
+        assert data["status"] in ("not_found", "unavailable", "error")
 
 
 class TestMcpRouteTest:

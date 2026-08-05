@@ -241,7 +241,7 @@ class TestApiSubscriptions:
     def test_refresh_unknown_subscription_source_returns_404(self, api_client):
         resp = api_client.post(
             f"{API_BASE}/api/subscriptions/sources/missing-source/refresh",
-            params={"apply": False},
+            params={"apply": "false"},
         )
         assert resp.status_code == 404
 

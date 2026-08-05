@@ -90,8 +90,15 @@ def assert_pool_contract(pool: dict[str, Any]) -> None:
     assert isinstance(pool["http"], int)
     assert isinstance(pool["https"], int)
     assert isinstance(pool["socks5"], int)
+    assert isinstance(pool["socks4"], int)
     assert isinstance(pool["total"], int)
-    assert pool["total"] == pool["http"] + pool["https"] + pool["socks5"]
+    # C5: total includes socks4; selectable is the count callers can actually
+    # select (not circuit-open, no encrypted_state, score >= min_score).
+    assert pool["total"] == (
+        pool["http"] + pool["https"] + pool["socks5"] + pool["socks4"]
+    )
+    assert isinstance(pool["selectable"], int)
+    assert pool["selectable"] <= pool["total"]
 
 
 def assert_redis_contract(redis: dict[str, Any]) -> None:
