@@ -108,6 +108,28 @@
 
 > 以下为**历史完成**记录，非当前主线。当前执行信号以 §Now / §Ready / §Keep-Later 为准。
 
+### P0 — `feedback-loop-closure`（父 + 8 child）
+
+**目标**：闭环审查（2026-08-04）发现主数据面闭环完整，但「反馈→状态→选择」回环存在系统性断裂（熔断不复位、网关真实流量不回写评分、清理扫错端、pending 无界增长、观测计数漂移、死配置/死代码）。收敛该回路。
+
+**当前状态**：已完成；父 + 8 child 归档至 `.trellis/tasks/archive/2026-08/08-04-feedback-loop-closure/` 与各 child 目录。dev 已更新到 `0c68e03`（+ 测试修复 `60dc65b`），端到端验证通过。
+
+**主要完成项（8 child）**：
+
+- [x] C2 `cleanup-low-score-direction`（`16c5a95`）：`cleanup_low_score` 改升序扫描，池 > limit 时真正命中低分候选
+- [x] C4 `pending-encrypted-reclaim`（`0dd14aa`）：`refresh_all` reconcile pending（订阅名册化）+ teardown HealthFailed 移除；不在激活时移除（避免 stale-active 清理回归）
+- [x] C1 `circuit-reset-wired`（`12d092c`）：`maybe_reset_circuit` 在 `add` 就地复位；网关/`apply_filter` 改 `is_circuit_open` 统一 alive 语义
+- [x] C3 `xray-active-failure-persists`（`95f4d86`）：active 首次复验失败调 `mark_failed_with_circuit`（durable + 网关可见），保留 D1 2 次连续 teardown 门
+- [x] C5 `status-counts-consistency`（`02595a2`）：`PoolStatus` 加 `socks4` + `selectable`（count vs 可选基数）；MCP `pool_status` 同步
+- [x] C6 `xray-registry-rebuild-on-restart`（`a07fad2`）：`xray.active_nodes` 取自 Redis `proxies:socks5` 而非内存 registry（重启后一致）
+- [x] C7 `dead-config-cleanup`（`9fdc69c`）：移除 `test_on_validate`；标注 `warp.optimizer`/`mcp` 未实现；drift guard
+- [x] C8 `dead-code-removal`（`cca2e72`）：删 `ewma`/`WarpChain`/`warp_chain_*`/`StaticUrlDiscover`/`ParsedProxy`/`is_alive`（-175 行净删）
+- [x] 测试修复（`0c68e03` + `60dc65b`）：fetcher `skipped` 状态断言；subscription `apply` 序列化 + MCP `error` 状态；`release_status` 契约 helper 加 socks4/selectable
+
+**关键设计取舍**：C1+C3 同 WIP（circuit 作统一反馈入口）；C4 不在激活时移除 pending（破坏 stale-active 检测）；C8 `large_enum_variant` `#[allow]`（热路径栈分配优于 Box 堆分配）。
+
+**评估项（未做，记录待决）**：C9 机场续费链 / C10 hysteria 静默丢弃报告 / C11 dedup_key 跨子系统格式 / C12 `store.add` 原子化。见父任务归档 `implement.md`。
+
 ### P0 — `dirty-window-hardening-v1`
 
 **目标**：缩短脏代理可被选中的窗口；删除 `free_pool.max_retry`；Basic 订阅 validate-then-admit；example `validate_interval_sec` 对齐 60s。
@@ -577,22 +599,7 @@
 > 可用性收敛期 P0-A/B/C 主线：A/B Done；**C 见 §Now**。  
 > 开工须 `task.py start`，禁止未 start 即写 Now。
 
-### `feedback-loop-closure`（父，P0，跨 crate）
-
-闭环审查（2026-08-04）落地任务集：收敛「反馈→状态→选择」回路。父任务 `.trellis/tasks/08-04-feedback-loop-closure` 拥有任务地图与跨 child 验收；**父任务不作为实现目标**，按子任务逐个 `task.py start`。8 个 child 均已完成 `prd.md`/`implement.md`（C1/C3 另有 `design.md`）：
-
-| 顺序 | Child | P | 一句话 |
-|---|---|---|---|
-| 1 | `08-04-cleanup-low-score-direction` | P0 | cleanup 扫描方向修正（升序取低分） |
-| 2 | `08-04-pending-encrypted-reclaim` | P0 | pending ZSet 成员回收（ZREM） |
-| 3a | `08-04-circuit-reset-wired` | P0 | 熔断复位接线 + alive 语义统一 |
-| 3b | `08-04-xray-active-failure-persists` | P0 | active 首次复验失败写 store + 网关读冷却（与 3a 同 WIP） |
-| 4 | `08-04-status-counts-consistency` | P1 | 计数器同源 + selectable/total |
-| 5 | `08-04-xray-registry-rebuild-on-restart` | P1 | 状态/tier 取自 Redis 而非内存 |
-| 6 | `08-04-dead-config-cleanup` | P1 | 死配置清理 + drift guard |
-| 7 | `08-04-dead-code-removal` | P2 | ewma/WarpChain/warp_chain_* 等删除 |
-
-开工须用户确认后经 `task.py start` 写入 §Now；可用性收敛期 1-WIP 不变。评估项（C9 机场续费 / C10 hysteria 报告 / C11 dedup_key / C12 add 原子化）见父任务 `implement.md`，不在本队列。
+（当前无排队 Ready 的 P0 项。`feedback-loop-closure` 已完成见 §Done。Later 见下。）
 
 ## Next
 
