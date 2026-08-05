@@ -214,7 +214,7 @@ class TestApiFetchers:
             first = data["fetchers"][0]
             assert "id" in first
             assert "name" in first
-            assert first["status"] in ("never_run", "success", "empty", "error")
+            assert first["status"] in ("never_run", "success", "empty", "error", "skipped")
             assert isinstance(first["fetched"], int)
             assert isinstance(first["parsed"], int)
 
