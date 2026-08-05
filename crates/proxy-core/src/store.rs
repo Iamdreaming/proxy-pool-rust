@@ -152,9 +152,6 @@ fn carry_forward_history(incoming: &Proxy, existing: Option<&Proxy>) -> Proxy {
     merged.country = merged.country.or_else(|| prev.country.clone());
     merged.country_name = merged.country_name.or_else(|| prev.country_name.clone());
     merged.is_overseas = prev.is_overseas || merged.is_overseas;
-    merged.warp_chain_ok = prev.warp_chain_ok;
-    merged.warp_chain_latency_ms = prev.warp_chain_latency_ms;
-    merged.warp_chain_last_test = prev.warp_chain_last_test;
     merged
 }
 

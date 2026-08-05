@@ -7,7 +7,6 @@ pub mod capability;
 pub mod circuit;
 pub mod config;
 pub mod dedup;
-pub mod ewma;
 pub mod fetcher;
 pub mod geoip;
 pub mod models;

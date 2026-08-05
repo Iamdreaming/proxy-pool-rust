@@ -135,14 +135,6 @@ impl SubscriptionProxy {
     }
 }
 
-/// Metadata attached to a parsed proxy: where it came from and when.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ParsedProxy {
-    pub proxy: SubscriptionProxy,
-    pub source_url: String,
-    pub discovered_at: chrono::DateTime<chrono::Utc>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,7 +9,6 @@
 - 📊 **评分系统**：基于延迟、成功率、匿名度的加权评分自动排序
 - 🔁 **智能路由**：域名规则 + GeoIP 自动分流 + 智能回退链
 - 🌐 **代理网关**：纯 Rust 实现 HTTP CONNECT + SOCKS5 代理网关
-- 🔗 **链式代理**：WarpChain 池代理 → WARP → 目标，双重跳转出口
 - 🛡️ **Circuit Breaker**：三态熔断器自动剔除不可用代理
 - 🔐 **xray 集成**：SS/VMess/Trojan/VLESS 加密节点自动激活，gRPC 自动重连
 - 📡 **订阅管理**：GitHub 自动发现 + URL 聚合 + Base64/YAML/Clash 解析

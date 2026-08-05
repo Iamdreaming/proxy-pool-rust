@@ -32,6 +32,7 @@ const DIRECT_REACHABLE_DOMAINS: &[&str] = &["github.com", "news.ycombinator.com"
 
 /// Runtime upstream selected for a gateway request.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // constructed once per gateway connection; 264B stack is cheaper than a Box heap alloc on the hot path
 pub enum Upstream {
     /// Connect directly to the target.
     Direct,
@@ -45,12 +46,6 @@ pub enum Upstream {
     },
     /// Route through an xray-node local SOCKS5 port.
     Xray { local_socks5_port: u16 },
-    /// Chain through a pool proxy and then WARP.
-    WarpChain {
-        proxy: Proxy,
-        socks5_host: String,
-        socks5_port: u16,
-    },
     /// No upstream is available.
     NoProxy,
 }
@@ -510,15 +505,9 @@ impl UpstreamSelector {
                     );
                 }
             }
+            (Upstream::Direct | Upstream::NoProxy, GatewayAttemptStatus::Failure) => {}
             (
-                Upstream::Direct | Upstream::WarpChain { .. } | Upstream::NoProxy,
-                GatewayAttemptStatus::Failure,
-            ) => {}
-            (
-                Upstream::Direct
-                | Upstream::WarpChain { .. }
-                | Upstream::NoProxy
-                | Upstream::Warp { .. },
+                Upstream::Direct | Upstream::NoProxy | Upstream::Warp { .. },
                 GatewayAttemptStatus::Success | GatewayAttemptStatus::Unavailable,
             ) => {}
             (Upstream::Xray { .. } | Upstream::Proxy(_), GatewayAttemptStatus::Unavailable) => {}

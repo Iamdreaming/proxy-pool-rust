@@ -145,11 +145,6 @@ pub struct Proxy {
     /// `true` means overseas (non-CN), `false` means domestic (CN).
     pub is_overseas: bool,
 
-    // -- WARP chain test --
-    pub warp_chain_ok: bool,
-    pub warp_chain_latency_ms: Option<f64>,
-    pub warp_chain_last_test: Option<DateTime<Utc>>,
-
     // -- Circuit breaker --
     pub circuit_open: bool,
     pub circuit_open_until: Option<DateTime<Utc>>,
@@ -190,9 +185,6 @@ impl Proxy {
             country: None,
             country_name: None,
             is_overseas: false,
-            warp_chain_ok: false,
-            warp_chain_latency_ms: None,
-            warp_chain_last_test: None,
             circuit_open: false,
             circuit_open_until: None,
             source: None,
@@ -243,12 +235,6 @@ impl Proxy {
     /// Attempt to parse `host:port` into a socket address.
     pub fn to_socket_addr(&self) -> Option<SocketAddr> {
         format!("{}:{}", self.host, self.port).parse().ok()
-    }
-
-    /// Whether this proxy is alive (not circuit-broken and has at least one
-    /// success, or is brand-new).
-    pub fn is_alive(&self) -> bool {
-        !self.circuit_open
     }
 }
 
@@ -491,7 +477,7 @@ mod tests {
     #[test]
     fn proxy_auth_fields_default_on_missing_json() {
         // Backward-compatible: stored Proxy JSON without auth still deserializes.
-        let json = r#"{"host":"1.2.3.4","port":8080,"protocol":"http","latency_ms":null,"anonymity":null,"last_check":null,"success_count":0,"fail_count":0,"quality_history":{"samples":[]},"country":null,"country_name":null,"is_overseas":false,"warp_chain_ok":false,"warp_chain_latency_ms":null,"warp_chain_last_test":null,"circuit_open":false,"circuit_open_until":null,"source":null}"#;
+        let json = r#"{"host":"1.2.3.4","port":8080,"protocol":"http","latency_ms":null,"anonymity":null,"last_check":null,"success_count":0,"fail_count":0,"quality_history":{"samples":[]},"country":null,"country_name":null,"is_overseas":false,"circuit_open":false,"circuit_open_until":null,"source":null}"#;
         let proxy: Proxy = serde_json::from_str(json).expect("legacy proxy json");
         assert!(proxy.username.is_none());
         assert!(proxy.password.is_none());
@@ -594,9 +580,6 @@ mod tests {
             "country":null,
             "country_name":null,
             "is_overseas":false,
-            "warp_chain_ok":false,
-            "warp_chain_latency_ms":null,
-            "warp_chain_last_test":null,
             "circuit_open":false,
             "circuit_open_until":null,
             "source":null

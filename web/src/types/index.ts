@@ -20,8 +20,6 @@ export interface Proxy {
   country: string | null
   country_name: string | null
   is_overseas: boolean
-  warp_chain_ok: boolean
-  warp_chain_latency_ms: number | null
   circuit_open: boolean
   source: string | null
 }

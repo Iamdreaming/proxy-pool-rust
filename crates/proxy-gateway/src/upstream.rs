@@ -1,6 +1,6 @@
 //! Upstream connection helpers for gateway handlers.
 
-use proxy_core::models::{Protocol, Proxy};
+use proxy_core::models::Protocol;
 use proxy_core::route_debug::Upstream;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -194,28 +194,6 @@ pub async fn connect_via_http_proxy(
     Ok(stream)
 }
 
-/// Connect to a target through a WarpChain: proxy -> WARP -> target.
-///
-/// Step 1: Connect to the pool proxy via SOCKS5, targeting the WARP SOCKS5 entry.
-/// Step 2: On the resulting stream, perform another SOCKS5 CONNECT to the actual target.
-pub async fn connect_via_warp_chain(
-    proxy: &Proxy,
-    warp_socks5_host: &str,
-    warp_socks5_port: u16,
-    target_addr: &str,
-) -> anyhow::Result<tokio::net::TcpStream> {
-    let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
-    let warp_addr = format!("{warp_socks5_host}:{warp_socks5_port}");
-
-    // Step 1: proxy -> WARP entry (authenticate to the pool proxy if it needs it)
-    let mut stream = connect_via_socks5(&proxy_addr, &warp_addr, proxy.credentials()).await?;
-
-    // Step 2: WARP -> target (SOCKS5 handshake on the already-tunneled stream)
-    socks5_handshake_on_stream(&mut stream, target_addr, None).await?;
-
-    Ok(stream)
-}
-
 /// Connect to `target_addr` using a concrete runtime upstream.
 pub async fn connect_to_upstream(
     upstream: &Upstream,
@@ -248,11 +226,6 @@ pub async fn connect_to_upstream(
             let upstream_addr = format!("127.0.0.1:{socks5_port}");
             connect_via_socks5(&upstream_addr, target_addr, None).await
         }
-        Upstream::WarpChain {
-            proxy,
-            socks5_host,
-            socks5_port,
-        } => connect_via_warp_chain(proxy, socks5_host, *socks5_port, target_addr).await,
         Upstream::NoProxy => anyhow::bail!("no upstream available"),
     }
 }
@@ -285,7 +258,7 @@ fn parse_target_addr(target: &str) -> anyhow::Result<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxy_core::models::Protocol;
+    use proxy_core::models::{Protocol, Proxy};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -341,39 +314,6 @@ mod tests {
         let _ = Upstream::Xray {
             local_socks5_port: 20000,
         };
-    }
-
-    #[test]
-    fn test_warp_chain_compiles() {
-        // Verify the WarpChain variant and connect_via_warp_chain signature
-        let proxy = Proxy::new("1.2.3.4", 1080, Protocol::Socks5);
-        let _ = Upstream::WarpChain {
-            proxy: proxy.clone(),
-            socks5_host: "127.0.0.1".into(),
-            socks5_port: 40000,
-        };
-    }
-
-    #[test]
-    fn test_warp_chain_upstream_variant() {
-        let proxy = Proxy::new("1.2.3.4", 1080, Protocol::Socks5);
-        let upstream = Upstream::WarpChain {
-            proxy: proxy.clone(),
-            socks5_host: "127.0.0.1".into(),
-            socks5_port: 40000,
-        };
-        if let Upstream::WarpChain {
-            proxy: p,
-            socks5_host: _,
-            socks5_port: port,
-        } = upstream
-        {
-            assert_eq!(p.host, "1.2.3.4");
-            assert_eq!(p.port, 1080);
-            assert_eq!(port, 40000);
-        } else {
-            panic!("Expected WarpChain variant");
-        }
     }
 
     #[test]
