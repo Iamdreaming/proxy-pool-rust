@@ -1,0 +1,30 @@
+{
+  "id": "batch1-closure-fix",
+  "name": "batch1-closure-fix",
+  "title": "第一批逻辑闭环修复 P1/P2/P4",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "proxy-core",
+  "priority": "P2",
+  "creator": "nightrain",
+  "assignee": "nightrain",
+  "createdAt": "2026-08-06",
+  "completedAt": "2026-08-06",
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "08-06-warp-health-monitor-fix",
+    "08-06-socks4-revalidate",
+    "08-06-xray-redis-degrade"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
