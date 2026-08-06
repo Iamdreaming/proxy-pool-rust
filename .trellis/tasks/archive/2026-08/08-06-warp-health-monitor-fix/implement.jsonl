@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/proxy-core/backend/index.md", "reason": "proxy-core spec 基线：warp health/balancer 与 status builder 改动需遵循的约定"}
+{"file": ".trellis/spec/guides/index.md", "reason": "共享编码与错误处理约定"}
