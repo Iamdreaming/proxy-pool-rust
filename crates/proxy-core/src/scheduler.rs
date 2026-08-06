@@ -389,12 +389,15 @@ impl Scheduler {
 
     /// Re-validate proxies already in the store; drop dead ones.
     ///
-    /// Uses a global dial budget across Http/Https/Socks5, skips pure
-    /// circuit-open proxies, and prefers the oldest `last_check` first so large
-    /// pools rotate coverage across cycles without exhausting home-modem NAT.
+    /// Uses a global dial budget across all protocols (Http/Https/Socks4/Socks5),
+    /// skips pure circuit-open proxies, and prefers the oldest `last_check` first
+    /// so large pools rotate coverage across cycles without exhausting home-modem NAT.
     pub async fn revalidate_existing(&self) -> anyhow::Result<()> {
         let mut pooled = Vec::new();
-        for protocol in [Protocol::Http, Protocol::Https, Protocol::Socks5] {
+        // Iterate Protocol::all() rather than a hand-written list so newly
+        // added protocols are covered automatically — Socks4 was previously
+        // omitted here, leaving socks4 proxies never revalidated (stale buildup).
+        for &protocol in Protocol::all() {
             match self.store.all(protocol).await {
                 Ok(mut existing) => pooled.append(&mut existing),
                 Err(e) => {
@@ -974,6 +977,14 @@ mod tests {
         let mut proxy = Proxy::new(host, 8080, Protocol::Http);
         proxy.last_check = last_check;
         proxy
+    }
+
+    #[test]
+    fn revalidate_protocols_include_socks4() {
+        // revalidate_existing iterates Protocol::all(); socks4 must be covered
+        // so socks4 proxies don't skip revalidation and become stale zombies.
+        assert!(Protocol::all().contains(&Protocol::Socks4));
+        assert_eq!(Protocol::all().len(), 4);
     }
 
     #[test]
