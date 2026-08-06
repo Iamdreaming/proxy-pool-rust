@@ -405,3 +405,39 @@ Closed scenario-quality-tiers: any/standard/premium exit tables, dual-parse rout
 ### Next Steps
 
 - None - task complete
+
+
+## Session 11: 逻辑闭环审查 + 第一批修复 P1/P2/P4（代码交付完成，dev 部署待 operator）
+
+**Date**: 2026-08-06
+**Task**: 逻辑闭环审查 + 第一批修复 P1/P2/P4（代码交付完成，dev 部署待 operator）
+**Package**: proxy-core
+**Branch**: `main`
+
+### Summary
+
+对 proxy-pool-rust 全仓库做逻辑闭环审查（4 haiku Explore 子代理 + dev 端到端实测），定级 5 类 P1-P8 缺陷。建 parent+3 child Trellis 任务并实现第一批：(1) child1 config.rs warp health_check_url default 由 cloudflare trace 改 google generate_204，消除探针假阳；(2) child2 scheduler.rs revalidate_existing 协议数组改 Protocol::all() 补 Socks4，止住 socks4 stale 僵尸；(3) child3 main.rs xray Redis 失败由 ? 终止进程改降级（labeled block+break），与订阅一致。3 commit push main，GH Actions docker-build 构建成功，GHCR 镜像就绪；workspace build/clippy/test 全绿。dev 部署受阻：update_service MCP 60s 超时 + 4min 轮询 git_hash 未变 7bd633c + 容器未重启，根因 proxy-mcp-server Watchtower 机制不可达（watchtower_url 内网，禁 SSH），本批修复效果验证留待 operator 在 dev 侧部署后复核（socks4 stale 下降 / warp health_check_url 是否被 settings 覆盖）。route_debug.rs + tests/integration/* 是其他任务未提交改动，未纳入本批。
+
+### Main Changes
+
+(Add details)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `06e5ea1` | (see git log) |
+| `5fc682b` | (see git log) |
+| `7bd633c` | (see git log) |
+
+### Testing
+
+- [OK] (Add test results)
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
