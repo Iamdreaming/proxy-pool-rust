@@ -250,109 +250,127 @@ async fn main() -> anyhow::Result<()> {
     let xray_supervisor_handle: Option<tokio::task::JoinHandle<()>>;
     let mut _xray_shutdown_guard: Option<tokio::sync::watch::Sender<bool>> = None;
 
-    if settings.xray.enabled {
-        tracing::info!("xray integration enabled");
+    // Xray is an optional enhancement. Its dedicated Redis connection is
+    // provisioned as part of the setup below; on failure we degrade (skip xray
+    // integration) instead of aborting the whole proxy-server process — this
+    // mirrors the subscription Redis degradation above (log + disable).
+    'xray: {
+        if settings.xray.enabled {
+            tracing::info!("xray integration enabled");
 
-        // 1. Generate bootstrap config
-        let xray_config_path = std::env::temp_dir().join("proxy-pool-xray-config.json");
-        if let Err(e) =
-            ConfigGenerator::write_bootstrap_config(&xray_config_path, settings.xray.api_port)
-        {
-            tracing::error!("xray: failed to write bootstrap config: {e}");
-        }
-
-        // 2. Start xray-core process and supervisor
-        let (xray_shutdown_tx, xray_shutdown_rx) = tokio::sync::watch::channel(false);
-        _xray_shutdown_guard = Some(xray_shutdown_tx);
-
-        // Clone the shutdown receiver for the reconnect loop.
-        let xray_shutdown_for_reconnect = xray_shutdown_rx.clone();
-
-        xray_supervisor_handle = match XrayProcess::start(
-            &settings.xray.binary_path,
-            &xray_config_path,
-            settings.xray.api_port,
-        )
-        .await
-        {
-            Ok(mut xray_process) => {
-                tracing::info!("xray-core process started");
-                Some(tokio::spawn(async move {
-                    xray_process.supervise(xray_shutdown_rx).await;
-                }))
+            // 1. Generate bootstrap config
+            let xray_config_path = std::env::temp_dir().join("proxy-pool-xray-config.json");
+            if let Err(e) =
+                ConfigGenerator::write_bootstrap_config(&xray_config_path, settings.xray.api_port)
+            {
+                tracing::error!("xray: failed to write bootstrap config: {e}");
             }
-            Err(e) => {
-                tracing::error!("xray: failed to start process: {e}");
-                None
-            }
-        };
 
-        // 3. Create port manager
-        let port_manager = Arc::new(PortManager::new(
-            settings.xray.port_range_start,
-            settings.xray.port_range_end,
-        ));
+            // 2. Start xray-core process and supervisor
+            let (xray_shutdown_tx, xray_shutdown_rx) = tokio::sync::watch::channel(false);
+            _xray_shutdown_guard = Some(xray_shutdown_tx);
 
-        // 4. Create gRPC client
-        let xray_client = Arc::new(RwLock::new(XrayClient::new(
-            settings.xray.api_port,
-            &settings.xray.binary_path,
-        )));
+            // Clone the shutdown receiver for the reconnect loop.
+            let xray_shutdown_for_reconnect = xray_shutdown_rx.clone();
 
-        // 4a. Connect gRPC client (may fail — reconnect loop will retry)
-        if let Err(e) = xray_client.write().await.connect().await {
-            tracing::warn!("xray gRPC initial connect failed: {e} (reconnect loop will retry)");
-        }
-
-        // 4b. Get connection state receiver for outbound sync
-        let connected_rx = xray_client.read().await.connected_rx();
-
-        // 4c. Clone the client for the reconnect loop (OutboundSync takes the original)
-        let xray_client_for_reconnect = xray_client.clone();
-
-        // 5. Create a separate PendingStore for outbound sync
-        let redis_for_xray = redis_client
-            .get_multiplexed_async_connection()
+            xray_supervisor_handle = match XrayProcess::start(
+                &settings.xray.binary_path,
+                &xray_config_path,
+                settings.xray.api_port,
+            )
             .await
-            .map_err(|e| anyhow::anyhow!("Redis connection for xray failed: {e}"))?;
-        let pending_for_xray = PendingStore::new(redis_for_xray);
-        let xray_validation = XrayValidationPlan::from_settings(&settings.xray, &settings.pool);
+            {
+                Ok(mut xray_process) => {
+                    tracing::info!("xray-core process started");
+                    Some(tokio::spawn(async move {
+                        xray_process.supervise(xray_shutdown_rx).await;
+                    }))
+                }
+                Err(e) => {
+                    tracing::error!("xray: failed to start process: {e}");
+                    None
+                }
+            };
 
-        // 6. Create outbound sync
-        let outbound_sync = Arc::new(OutboundSync::new(
-            pending_for_xray,
-            store.clone(),
-            xray_client,
-            port_manager,
-            OutboundSyncOptions {
-                config: settings.xray.clone(),
-                validation: xray_validation,
-                connected_rx,
-                status_registry: xray_status.clone().unwrap_or_else(XrayStatusRegistry::new),
-            },
-        ));
+            // 3. Create port manager
+            let port_manager = Arc::new(PortManager::new(
+                settings.xray.port_range_start,
+                settings.xray.port_range_end,
+            ));
 
-        // 7. Spawn reconnect loop
-        {
-            tokio::spawn(async move {
-                XrayClient::reconnect_loop(xray_client_for_reconnect, xray_shutdown_for_reconnect)
+            // 4. Create gRPC client
+            let xray_client = Arc::new(RwLock::new(XrayClient::new(
+                settings.xray.api_port,
+                &settings.xray.binary_path,
+            )));
+
+            // 4a. Connect gRPC client (may fail — reconnect loop will retry)
+            if let Err(e) = xray_client.write().await.connect().await {
+                tracing::warn!("xray gRPC initial connect failed: {e} (reconnect loop will retry)");
+            }
+
+            // 4b. Get connection state receiver for outbound sync
+            let connected_rx = xray_client.read().await.connected_rx();
+
+            // 4c. Clone the client for the reconnect loop (OutboundSync takes the original)
+            let xray_client_for_reconnect = xray_client.clone();
+
+            // 5. Create a separate PendingStore for outbound sync. If xray's
+            // dedicated Redis connection fails, disable xray integration (skip the
+            // outbound-sync spawn) instead of aborting the process. Any supervisor
+            // spawned in step 2 keeps retrying grpc but no nodes will be managed.
+            let redis_for_xray = match redis_client.get_multiplexed_async_connection().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    tracing::error!(
+                        "xray Redis connection failed: {e}; xray integration disabled (outbound sync skipped)"
+                    );
+                    xray_sync_handle = None;
+                    break 'xray;
+                }
+            };
+            let pending_for_xray = PendingStore::new(redis_for_xray);
+            let xray_validation = XrayValidationPlan::from_settings(&settings.xray, &settings.pool);
+
+            // 6. Create outbound sync
+            let outbound_sync = Arc::new(OutboundSync::new(
+                pending_for_xray,
+                store.clone(),
+                xray_client,
+                port_manager,
+                OutboundSyncOptions {
+                    config: settings.xray.clone(),
+                    validation: xray_validation,
+                    connected_rx,
+                    status_registry: xray_status.clone().unwrap_or_else(XrayStatusRegistry::new),
+                },
+            ));
+
+            // 7. Spawn reconnect loop
+            {
+                tokio::spawn(async move {
+                    XrayClient::reconnect_loop(
+                        xray_client_for_reconnect,
+                        xray_shutdown_for_reconnect,
+                    )
                     .await;
-            });
-        }
+                });
+            }
 
-        // 8. Spawn outbound sync loop
-        {
-            let s = outbound_sync.clone();
-            let counter = xray_active_count.clone();
-            xray_sync_handle = Some(tokio::spawn(async move {
-                s.run(counter).await;
-            }));
+            // 8. Spawn outbound sync loop
+            {
+                let s = outbound_sync.clone();
+                let counter = xray_active_count.clone();
+                xray_sync_handle = Some(tokio::spawn(async move {
+                    s.run(counter).await;
+                }));
+            }
+        } else {
+            tracing::info!("xray integration disabled (set xray.enabled=true to enable)");
+            xray_sync_handle = None;
+            xray_supervisor_handle = None;
         }
-    } else {
-        tracing::info!("xray integration disabled (set xray.enabled=true to enable)");
-        xray_sync_handle = None;
-        xray_supervisor_handle = None;
-    };
+    }
 
     // Launch all services concurrently
     let scheduler_task = {
