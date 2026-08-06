@@ -387,6 +387,10 @@ pub struct WarpSettings {
     pub health_check_interval_sec: u64,
     #[serde(default = "default_warp_health_timeout")]
     pub health_check_timeout_sec: u64,
+    /// URL probed through each WARP SOCKS5 port to judge health. Must be a
+    /// neutral, globally-reachable target that mirrors real traffic — do NOT
+    /// use a WARP/Cloudflare-owned endpoint, which stays reachable even when
+    /// the tunnel cannot forward real domains, masking failures.
     #[serde(default = "default_warp_health_url")]
     pub health_check_url: String,
     #[serde(default = "default_warp_fail_threshold")]
@@ -1237,7 +1241,12 @@ fn default_warp_health_timeout() -> u64 {
     10
 }
 fn default_warp_health_url() -> String {
-    "https://www.cloudflare.com/cdn-cgi/trace".into()
+    // A neutral, globally-reachable 204 endpoint. Chosen over Cloudflare's
+    // /cdn-cgi/trace: that is WARP's own edge and stays reachable even when
+    // the sing-box tunnel cannot forward real domains, producing false
+    // positives. The probe target must mirror real traffic so a healthy probe
+    // implies a usable tunnel.
+    "https://www.google.com/generate_204".into()
 }
 fn default_warp_fail_threshold() -> u32 {
     3
@@ -1904,6 +1913,14 @@ monosans: { enabled: false }
         assert_eq!(config.mtu, 1408);
         assert_eq!(config.socks5_port_start, 9091);
         assert_eq!(config.network, "");
+    }
+
+    #[test]
+    fn warp_health_url_default_is_neutral() {
+        // Must not be a WARP/Cloudflare-owned endpoint; see default_warp_health_url.
+        let url = default_warp_health_url();
+        assert_eq!(url, "https://www.google.com/generate_204");
+        assert!(!url.contains("cloudflare"));
     }
 
     #[test]
